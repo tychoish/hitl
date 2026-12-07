@@ -1028,9 +1028,32 @@ Running and discarded plans cannot be reset.  Agent approval is revoked."
   "Rebuild PLAN from fresh domain targets, reset its steps and save it.
 The domain's :regenerate callback receives PLAN and returns a target list.
 Operations, identity, scope and origin are retained.  Old step progress is
-discarded, so execution may repeat side effects.  Return PLAN."
+discarded, so execution may repeat side effects.  A plan made by
+`hitl-plan-create-collecting' is instead reset to its collect step alone,
+so collecting again finds fresh work.  Return PLAN."
   (when (memq (hitl-plan-status plan) '(running discarded))
     (user-error "Cannot regenerate a %s plan" (hitl-plan-status plan)))
+  (if-let* (((eq (hitl-plan-execution plan) 'steps))
+            (collect (seq-find (lambda (step)
+                                 (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'collect))
+                               (hitl-plan-steps plan))))
+      (hitl-plan--regenerate-collecting plan collect)
+    (hitl-plan--regenerate-from-domain plan)))
+
+(defun hitl-plan--regenerate-collecting (plan collect)
+  "Reset PLAN to its COLLECT step alone, so the next run collects afresh.
+Return PLAN, saved."
+  (let ((op (hitl-plan-step-op collect)))
+    (setf (hitl-plan-steps plan)
+          (list (hitl-plan--make-step 1 (hitl-plan-step-target collect) op))
+          (hitl-plan-ops plan) (list op)
+          (hitl-plan-status plan) 'draft
+          (hitl-plan-metadata plan)
+          (plist-put (hitl-plan-metadata plan) :approved nil))
+    (hitl-plan-save plan)))
+
+(defun hitl-plan--regenerate-from-domain (plan)
+  "Rebuild PLAN's steps from its domain's `:regenerate' targets; return PLAN."
   (let* ((domain (hitl-plan-get-domain (hitl-plan-domain plan)))
          (callback (hitl-plan-domain-regenerate domain)))
     (unless callback

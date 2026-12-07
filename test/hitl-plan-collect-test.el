@@ -121,5 +121,15 @@ KEYS are passed to `hitl-plan-create-collecting'."
       (should (equal '(done pending)
                      (seq-map #'hitl-plan-step-status (hitl-plan-steps plan)))))))
 
+(ert-deftest hitl-plan-collect-regenerate-collects-again ()
+  (hitl-plan-collect-test--with-env
+    (hitl-plan-register-collect 'collect-test :collectors '(hitl-plan-collect-test--scan))
+    (let ((plan (hitl-plan-collect-test--run 'hitl-plan-collect-test--scan)))
+      (should (= 3 (length (hitl-plan-steps plan))))
+      (hitl-plan-regenerate plan)
+      (should (equal '(pending) (seq-map #'hitl-plan-step-status (hitl-plan-steps plan))))
+      (should (equal "scan" (cdr (hitl-plan-collect-format-target
+                                  (hitl-plan-step-target (car (hitl-plan-steps plan))))))))))
+
 (provide 'hitl-plan-collect-test)
 ;;; hitl-plan-collect-test.el ends here
