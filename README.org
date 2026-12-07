@@ -329,6 +329,48 @@ Dynamic executable insertion is a trusted Lisp API. MCP-origin plans and
 restricted execution cannot insert executable steps. No new MCP mutation or
 resolution tools are exposed by this extension.
 
+** Plans That Collect Their Own Work
+
+Some operations cannot name their steps until they have gathered data: which
+worktrees are merged, which pull requests are yours, what a chain of branches
+looks like. Gathering first blocks the caller, so create the plan at once and
+let its first step, =collect=, gather the work. =hitl-plan-create-collecting=
+makes an ordered plan with that one step; =hitl-plan-collect-start= runs it.
+The step calls a collector function, suspends, and when the collector answers
+appends the steps it found, so the plan buffer shows work arriving while Emacs
+stays responsive. Collection stops after that: the new steps stay pending for
+review and never run automatically.
+
+#+begin_src emacs-lisp
+(hitl-plan-register-domain 'my-things :resolve-target #'identity
+  :format-target (lambda (target)
+                   (or (hitl-plan-collect-format-target target)
+                       (cons "" (format "%s" target)))))
+(hitl-plan-register-op 'my-things 'tidy :apply #'my-things-tidy)
+(hitl-plan-register-collect 'my-things :collectors '(my-things-scan))
+
+(hitl-plan-collect-start
+ (hitl-plan-create-collecting
+  :domain 'my-things :collector 'my-things-scan :feature 'my-things
+  :args (list dir) :op 'tidy :label "scan for things"))
+#+end_src
+
+The collector is called with the saved arguments and returns a list of
+targets, one step each. It may instead return a plist with any of =:targets=,
+=:steps= (a list of =(:op OP :target TARGET)= for mixed operations),
+=:description= and =:metadata= (merged into the plan's). An error fails the
+step with its message. =hitl-plan-register-collect= takes the allowed
+=:collectors=, so a saved plan cannot name an arbitrary function, and an
+optional =:collected= callback =(PLAN RESPONSE)= that runs after the steps are
+appended.
+
+=hitl-plan-collect-runner= decides where the collector runs. The default calls
+it in this Emacs from an idle timer. Set it, or pass a runner to
+=hitl-plan-collect-start=, to a function =(FN ARGS FEATURE ON-DONE ON-ERROR)=
+that runs FN elsewhere, such as a worker sprite, and calls ON-DONE with the
+result or ON-ERROR with a message. =hitl-plan-regenerate= on a collecting plan
+resets it to its collect step so the next run collects afresh.
+
 ** Persistence in One .eld File per Plan
 
 Plan ids are assumed unique across stores. The in-memory cache is keyed by id
