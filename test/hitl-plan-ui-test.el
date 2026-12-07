@@ -742,5 +742,63 @@
         (should (eq 'hitl-plan-skipped-face
                     (get-text-property (+ 4 (line-beginning-position)) 'face)))))))
 
+(ert-deftest hitl-plan-ui-test-edit-step-alternatives-and-other ()
+  "Key `e' edits a single step from offered alternatives or another op."
+  (hitl-plan-ui-test--with-env
+    (hitl-plan-register-op 'stub 'mark :key ?m :label "mark"
+      :read-args (lambda () (list "custom"))
+      :alternatives (lambda (_plan _step)
+                      '((:label "mark -> alt" :op (mark "alt"))
+                        (:label "other" :op (other))))
+      :describe (lambda (arg) (format "mark:%s" arg))
+      :apply (lambda (&rest a) (push (cons 'mark a) hitl-plan-ui-test--applied)))
+    (let* ((plan (hitl-plan-create
+                  :domain 'stub :ops '((mark "orig"))
+                  :targets '((:file "a.org" :name "Alpha")
+                             (:file "b.org" :name "Beta"))))
+           (buf (hitl-plan-review plan nil)))
+      (should (eq #'hitl-plan-ui-edit-step (keymap-lookup hitl-plan-mode-map "e")))
+      (with-current-buffer buf
+        (hitl-plan-ui-test--goto-step 2)
+        (cl-letf (((symbol-function 'hitl-plan-ui--complete)
+                   (lambda (_prompt _cands &rest _) "mark -> alt")))
+          (hitl-plan-ui-edit-step))
+        (should (= 2 (length (hitl-plan-ops plan))))
+        (should (equal '("orig") (hitl-plan-op-args (hitl-plan-step-op (nth 0 (hitl-plan-steps plan))))))
+        (should (equal '("alt") (hitl-plan-op-args (hitl-plan-step-op (nth 1 (hitl-plan-steps plan))))))
+        (should (string-match-p "mark:alt" (buffer-string)))
+        ;; Choosing "Other operation..." prompts for a registered op and runs :read-args.
+        (hitl-plan-ui-test--goto-step 1)
+        (let ((calls 0))
+          (cl-letf (((symbol-function 'hitl-plan-ui--complete)
+                     (lambda (_prompt _cands &rest _)
+                       (cl-incf calls)
+                       (if (= calls 1) "Other operation..." "other"))))
+            (hitl-plan-ui-edit-step)))
+        (should (eq 'other (hitl-plan-op-name (hitl-plan-step-op (nth 0 (hitl-plan-steps plan))))))))))
+
+(ert-deftest hitl-plan-ui-test-edit-step-prefix-applies-to-matching ()
+  "Prefix arg on `hitl-plan-ui-edit-step' updates all pending steps with same op."
+  (hitl-plan-ui-test--with-env
+    (hitl-plan-register-op 'stub 'mark :key ?m :label "mark"
+      :alternatives (lambda (_plan _step)
+                      '((:label "mark -> alt" :op (mark "alt"))))
+      :describe (lambda (arg) (format "mark:%s" arg))
+      :apply (lambda (&rest a) (push (cons 'mark a) hitl-plan-ui-test--applied)))
+    (let* ((plan (hitl-plan-create
+                  :domain 'stub :ops '((mark "orig"))
+                  :targets '((:file "a.org" :name "Alpha")
+                             (:file "b.org" :name "Beta"))))
+           (buf (hitl-plan-review plan nil)))
+      (with-current-buffer buf
+        (hitl-plan-ui-test--goto-step 1)
+        (cl-letf (((symbol-function 'hitl-plan-ui--complete)
+                   (lambda (_prompt _cands &rest _) "mark -> alt")))
+          (hitl-plan-ui-edit-step t))
+        (should (= 1 (length (hitl-plan-ops plan))))
+        (should (equal '(("alt") ("alt"))
+                       (mapcar (lambda (s) (hitl-plan-op-args (hitl-plan-step-op s)))
+                               (hitl-plan-steps plan))))))))
+
 (provide 'hitl-plan-ui-test)
 ;;; hitl-plan-ui-test.el ends here

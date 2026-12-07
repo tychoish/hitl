@@ -1301,5 +1301,56 @@
         (should (equal "not applicable"
                        (hitl-plan-step-message (nth 1 (hitl-plan-steps plan)))))))))
 
+(ert-deftest hitl-plan-test-step-alternatives-and-set-step-op ()
+  "Steps expose deduplicated alternatives and support per-step op replacement."
+  (hitl-plan-test--with-env
+    (let (applied)
+      (hitl-plan-register-domain 'edit-dom
+        :resolve-target #'identity
+        :step-alternatives (lambda (_plan _step)
+                             '((:label "Alt B" :op (act "B"))
+                               (:label "Other op" :op (alt-act "Z")))))
+      (hitl-plan-register-op 'edit-dom 'act
+        :alternatives (lambda (_plan _step)
+                        '((:label "Alt A" :op (act "A"))
+                          (:label "Alt B dup" :op (act "B"))))
+        :validate (lambda (arg)
+                    (when (equal arg "BAD") "bad arg"))
+        :describe (lambda (arg) (format "act:%s" arg))
+        :apply (lambda (arg) (push (list hitl-plan-current-target arg) applied)))
+      (hitl-plan-register-op 'edit-dom 'alt-act
+        :describe (lambda (arg) (format "alt:%s" arg))
+        :apply (lambda (arg) (push (list hitl-plan-current-target 'alt arg) applied)))
+      (let* ((plan (hitl-plan-create :domain 'edit-dom
+                                     :targets '(t1 t2)
+                                     :ops '((act "A"))))
+             (steps (hitl-plan-steps plan))
+             (s1 (nth 0 steps))
+             (s2 (nth 1 steps)))
+        ;; Alternatives merge op and domain lists, deduplicated by (name . args).
+        (let ((alts (hitl-plan-step-alternatives plan s1)))
+          (should (equal '("Alt A" "Alt B dup" "Other op")
+                         (mapcar (lambda (a) (plist-get a :label)) alts))))
+        ;; Validation errors are surfaced as user-error.
+        (should-error (hitl-plan-set-step-op plan s2 '(act "BAD")) :type 'user-error)
+        ;; Replacing s2 with (act "B") keeps s1 on (act "A") and adds (act "B") to ops.
+        (hitl-plan-set-step-op plan s2 '(act "B"))
+        (should (= 2 (length (hitl-plan-ops plan))))
+        (should (equal '("A") (hitl-plan-op-args (hitl-plan-step-op s1))))
+        (should (equal '("B") (hitl-plan-op-args (hitl-plan-step-op s2))))
+        ;; Replacing s1 with (act "B") reuses the existing op and prunes unused (act "A").
+        (hitl-plan-set-step-op plan s1 '(act "B"))
+        (should (= 1 (length (hitl-plan-ops plan))))
+        (should (eq (hitl-plan-step-op s1) (hitl-plan-step-op s2)))
+        ;; Failed steps reset to pending when edited; done steps cannot be edited.
+        (setf (hitl-plan-step-status s2) 'failed
+              (hitl-plan-step-message s2) "old error")
+        (hitl-plan-set-step-op plan s2 '(alt-act "Z"))
+        (should (eq 'pending (hitl-plan-step-status s2)))
+        (should-not (hitl-plan-step-message s2))
+        (hitl-plan-execute plan)
+        (should (equal '((t1 "B") (t2 alt "Z")) (nreverse applied)))
+        (should-error (hitl-plan-set-step-op plan s1 '(act "A")) :type 'user-error)))))
+
 (provide 'hitl-plan-test)
 ;;; hitl-plan-test.el ends here

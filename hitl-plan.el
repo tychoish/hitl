@@ -160,7 +160,7 @@ suspension data.  HISTORY records transitions, including prior failures."
                                  (:copier nil))
   "Registered operation specification."
   domain name key label read-args apply describe from-json schema validate
-  queueable order-last extra resume)
+  queueable order-last extra resume alternatives)
 
 (cl-defstruct (hitl-plan-domain (:constructor hitl-plan-domain--make)
                                 (:predicate hitl-plan-domain-struct-p)
@@ -184,7 +184,7 @@ explicit targets so an agent cannot show one thing and act on another."
   build-batch rebuild-batch lock-batch unlock-batch driver inject-note
   unresolved-status unresolved-message accept-buffer
   directory migrate-plist after-steps-added sanitize-target
-  target-directory regenerate recover-step after-reset)
+  target-directory regenerate recover-step after-reset step-alternatives)
 
 (defvar hitl-plan--store (make-hash-table :test #'equal)
   "In-memory cache of `hitl-plan' objects keyed by ID.
@@ -252,7 +252,8 @@ sets by queueing the plan interactively (see
           build-batch rebuild-batch lock-batch unlock-batch driver inject-note
           unresolved-status unresolved-message accept-buffer
           directory migrate-plist after-steps-added sanitize-target
-          target-directory regenerate recover-step after-reset)
+          target-directory regenerate recover-step after-reset
+          step-alternatives)
   "Register (or replace) target domain NAME and return its struct.
 The keyword arguments LABEL (default: the symbol name), RESOLVE-TARGET,
 CAPTURE-TARGET, FORMAT-TARGET, VISIT-TARGET, BUILD-BATCH, REBUILD-BATCH,
@@ -264,6 +265,7 @@ TARGET-DIRECTORY takes a target and returns its working directory.
 REGENERATE takes a plan and returns fresh targets for its operations.
 RECOVER-STEP takes a plan and failed step and dispatches a recovery action.
 AFTER-RESET takes a plan and its reset steps to clear domain-specific state.
+STEP-ALTERNATIVES takes a plan and step and returns candidate ops.
 Domains are kept in registration order (re-registering keeps a
 domain's place), which breaks ties whenever several domains match, for
 example two domains sharing one :directory store."
@@ -284,7 +286,8 @@ example two domains sharing one :directory store."
             :migrate-plist migrate-plist :after-steps-added after-steps-added
             :sanitize-target sanitize-target
             :target-directory target-directory :regenerate regenerate
-            :recover-step recover-step :after-reset after-reset)
+            :recover-step recover-step :after-reset after-reset
+            :step-alternatives step-alternatives)
            hitl-plan--domain-registry))
 
 (defun hitl-plan-in-domain-p (plan name)
@@ -322,7 +325,7 @@ DOMAIN is a name (symbol or string) or a `hitl-plan-domain'.  The domain's
 
 (cl-defun hitl-plan-register-op
     (domain name &key key label queueable read-args validate apply describe
-            from-json schema order-last extra resume)
+            from-json schema order-last extra resume alternatives)
   "Register operation NAME under DOMAIN (a symbol, or t for any domain).
 KEY is an optional character that must be unique within DOMAIN.  APPLY is
 called with the operation's args (and may return `hitl-plan-skip' to mark
@@ -334,7 +337,8 @@ operations safe to run without prompting; ORDER-LAST runs the operation
 after all others; EXTRA is an arbitrary plist of domain metadata, read
 with `hitl-plan-op-spec-extra'.  RESUME receives a saved response followed
 by the operation's args when a suspended ordered step resumes; APPLY is
-not called again.  Returns the `hitl-plan-op-spec'."
+not called again.  ALTERNATIVES receives (PLAN STEP) and returns candidate
+replacement ops for step editing.  Returns the `hitl-plan-op-spec'."
   (declare (indent 2))
   (unless (and domain (symbolp domain))
     (user-error "Domain must be a symbol: %S" domain))
@@ -352,7 +356,8 @@ not called again.  Returns the `hitl-plan-op-spec'."
             :label (or label (symbol-name name))
             :read-args read-args :apply apply :describe describe
             :from-json from-json :schema schema :validate validate
-            :queueable queueable :order-last order-last :extra extra :resume resume)
+            :queueable queueable :order-last order-last :extra extra
+            :resume resume :alternatives alternatives)
            hitl-plan--op-registry))
 
 (defun hitl-plan--domain-specs (domain)
@@ -893,6 +898,100 @@ append through `hitl-plan-insert-steps', preserving existing step order."
       (when (and (eq (hitl-plan-status plan) 'complete)
                  (seq-some (lambda (step) (eq (hitl-plan-step-status step) 'pending))
                            new-steps))
+        (setf (hitl-plan-status plan) 'paused))
+      (hitl-plan-save plan))))
+
+(defun hitl-plan--normalize-alternative (domain entry)
+  "Normalize alternative ENTRY in DOMAIN to (:label :annotation :op)."
+  (let* ((plist-p (and (consp entry) (plistp entry) (plist-member entry :op)))
+         (raw-op (cond (plist-p (plist-get entry :op))
+                       ((and (consp entry) (not (symbolp (car entry))))
+                        (cdr entry))
+                       (t entry)))
+         (op (hitl-plan--normalize-op raw-op))
+         (desc (hitl-plan-describe-op domain op))
+         (label (or (and plist-p (plist-get entry :label))
+                    (and (consp entry) (stringp (car entry)) (car entry))
+                    desc))
+         (annotation (or (and plist-p (plist-get entry :annotation))
+                         (unless (equal label desc) desc))))
+    (list :label label :annotation annotation :op op)))
+
+(defun hitl-plan-step-alternatives (plan step)
+  "Return deduplicated alternative ops for STEP of PLAN.
+Each element is a plist (:label STRING :annotation STRING-OR-NIL :op OP)
+produced from the step operation's :alternatives callback and the domain's
+:step-alternatives callback."
+  (let* ((dom-name (hitl-plan-domain plan))
+         (domain (hitl-plan-get-domain dom-name))
+         (op (hitl-plan-step-op step))
+         (spec (and op (hitl-plan-get-op dom-name (hitl-plan-op-name op))))
+         (op-fn (and spec (hitl-plan-op-spec-alternatives spec)))
+         (dom-fn (and domain (hitl-plan-domain-step-alternatives domain)))
+         (raw (append (and op-fn (funcall op-fn plan step))
+                      (and dom-fn (funcall dom-fn plan step))))
+         (seen nil)
+         (result nil))
+    (dolist (entry raw)
+      (let* ((norm (hitl-plan--normalize-alternative dom-name entry))
+             (cand-op (plist-get norm :op))
+             (key (cons (hitl-plan-op-name cand-op) (hitl-plan-op-args cand-op))))
+        (unless (member key seen)
+          (push key seen)
+          (push norm result))))
+    (nreverse result)))
+
+(defun hitl-plan-set-step-op (plan step new-op &optional matching)
+  "Replace STEP's operation in PLAN with NEW-OP, save, and return PLAN.
+When MATCHING is non-nil (a predicate on a step), update every editable
+step matching it (pending, failed, or missing, plus STEP itself).  Prunes
+unused ops from PLAN, reopens a complete plan if pending steps exist, and
+resets failed, missing, or skipped edited steps to pending."
+  (when (memq (hitl-plan-status plan) '(running discarded))
+    (user-error "Cannot edit a %s plan" (hitl-plan-status plan)))
+  (when (and (not matching) (eq (hitl-plan-step-status step) 'done))
+    (user-error "Cannot edit a completed step"))
+  (let* ((dom-name (hitl-plan-domain plan))
+         (norm (hitl-plan--normalize-op new-op))
+         (spec (or (hitl-plan-get-op dom-name (hitl-plan-op-name norm))
+                   (user-error "Unknown operation: %s" (hitl-plan-op-name norm))))
+         (validate (hitl-plan-op-spec-validate spec)))
+    (when-let* ((problem (and validate (apply validate (hitl-plan-op-args norm)))))
+      (user-error "%s" problem))
+    (let* ((existing (seq-find (lambda (o)
+                                 (and (eq (hitl-plan-op-name o) (hitl-plan-op-name norm))
+                                      (equal (hitl-plan-op-args o) (hitl-plan-op-args norm))))
+                               (hitl-plan-ops plan)))
+           (target-op (or existing norm))
+           (targets (if matching
+                        (seq-filter
+                         (lambda (s)
+                           (and (not (eq (hitl-plan-step-status s) 'done))
+                                (or (eq s step)
+                                    (and (memq (hitl-plan-step-status s) '(pending failed missing))
+                                         (funcall matching s)))))
+                         (hitl-plan-steps plan))
+                      (list step))))
+      (unless targets
+        (user-error "No editable steps matched"))
+      (dolist (s targets)
+        (setf (hitl-plan-step-op s) target-op)
+        (when (memq (hitl-plan-step-status s) '(failed missing skipped))
+          (setf (hitl-plan-step-status s) 'pending
+                (hitl-plan-step-message s) nil)))
+      (let* ((used (seq-filter (lambda (o)
+                                 (seq-some (lambda (s) (eq (hitl-plan-step-op s) o))
+                                           (hitl-plan-steps plan)))
+                               (if existing
+                                   (hitl-plan-ops plan)
+                                 (append (hitl-plan-ops plan) (list target-op)))))
+             (ordered (if (eq (hitl-plan-execution plan) 'steps)
+                          used
+                        (hitl-plan-order-ops dom-name used))))
+        (setf (hitl-plan-ops plan) ordered))
+      (when (and (eq (hitl-plan-status plan) 'complete)
+                 (seq-some (lambda (s) (eq (hitl-plan-step-status s) 'pending))
+                           (hitl-plan-steps plan)))
         (setf (hitl-plan-status plan) 'paused))
       (hitl-plan-save plan))))
 

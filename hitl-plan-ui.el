@@ -214,7 +214,8 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
      ("f" "fix" hitl-plan-ui-recover-step))
     ("Select" ("m/u" "toggle" hitl-plan-ui-toggle-skip)
      ("S" "skip all" hitl-plan-ui-skip-all)
-     ("A" "select all" hitl-plan-ui-select-all))
+     ("A" "select all" hitl-plan-ui-select-all)
+     ("e" "edit" hitl-plan-ui-edit-step))
     ("Plan" ("a" "add op" hitl-plan-ui-add-op)
      ("n" "note" hitl-plan-ui-edit-note)
      ("L" "log-notes" hitl-plan-ui-cycle-log-notes)
@@ -552,26 +553,80 @@ prompted for (set them beforehand with \\[hitl-plan-ui-edit-note])."
   (interactive)
   (hitl-plan-ui--set-all-selection t))
 
-(defun hitl-plan-ui-add-op ()
-  "Prompt for a registered operation and add it to the current plan."
-  (interactive)
-  (let* ((plan (hitl-plan-ui--plan))
-         (domain (hitl-plan-domain plan))
-         (cands (mapcar (lambda (spec)
+(defun hitl-plan-ui--read-registered-op (domain &optional prompt)
+  "Prompt with PROMPT for a registered op in DOMAIN and read its args.
+Returns a `hitl-plan-op' struct."
+  (let* ((cands (mapcar (lambda (spec)
                           (cons (symbol-name (hitl-plan-op-spec-name spec))
                                 (format "[%c] %s"
                                         (or (hitl-plan-op-spec-key spec) ?\s)
                                         (or (hitl-plan-op-spec-label spec) ""))))
                         (hitl-plan-registered-ops domain)))
-         (choice (progn (unless cands (user-error "No operations registered"))
-                        (hitl-plan-ui--complete "Add operation: " cands
-                                                'hitl-plan-op 'hitl-plan-op-history)))
+         (_ (unless cands (user-error "No operations registered")))
+         (choice (hitl-plan-ui--complete (or prompt "Operation: ") cands
+                                         'hitl-plan-op 'hitl-plan-op-history))
          (spec (or (hitl-plan-get-op domain choice)
                    (user-error "Unknown operation: %s" choice)))
          (args (when-let* ((reader (hitl-plan-op-spec-read-args spec)))
                  (funcall reader))))
-    (hitl-plan-add-op plan (cons (hitl-plan-op-spec-name spec) args))
+    (hitl-plan-op--make :name (hitl-plan-op-spec-name spec) :args args)))
+
+(defun hitl-plan-ui-add-op ()
+  "Prompt for a registered operation and add it to the current plan."
+  (interactive)
+  (let* ((plan (hitl-plan-ui--plan))
+         (op (hitl-plan-ui--read-registered-op (hitl-plan-domain plan)
+                                               "Add operation: ")))
+    (hitl-plan-add-op plan op)
     (hitl-plan-ui--render plan)))
+
+(defun hitl-plan-ui-edit-step (&optional all-matching)
+  "Edit the operation for the step at point from offered alternatives.
+Offers domain/operation alternatives for the step (plus \"Other
+operation...\" to choose any registered operation).  With prefix arg
+ALL-MATCHING, apply the choice to all pending/failed steps sharing the
+same current operation."
+  (interactive "P")
+  (let* ((plan (hitl-plan-ui--plan))
+         (step (hitl-plan-ui--step))
+         (_ (when (memq (hitl-plan-status plan) '(running discarded))
+              (user-error "Cannot edit a %s plan" (hitl-plan-status plan))))
+         (_ (when (eq (hitl-plan-step-status step) 'done)
+              (user-error "Cannot edit a completed step")))
+         (domain (hitl-plan-domain plan))
+         (orig-op (hitl-plan-step-op step))
+         (alts (hitl-plan-step-alternatives plan step))
+         (new-op
+          (if (null alts)
+              (hitl-plan-ui--read-registered-op domain "Step operation: ")
+            (let* ((other-label "Other operation...")
+                   (table (append
+                           (mapcar (lambda (alt)
+                                     (cons (plist-get alt :label)
+                                           (cons (or (plist-get alt :annotation) "")
+                                                 (plist-get alt :op))))
+                                   alts)
+                           (list (cons other-label
+                                       (cons "Pick any registered operation" nil)))))
+                   (cands (mapcar (lambda (entry) (cons (car entry) (cadr entry)))
+                                  table))
+                   (choice (hitl-plan-ui--complete
+                            (format "Edit step %s: "
+                                    (hitl-plan-ui-clean-string (hitl-plan-step-id step) 6))
+                            cands 'hitl-plan-op 'hitl-plan-op-history)))
+              (if (equal choice other-label)
+                  (hitl-plan-ui--read-registered-op domain "Step operation: ")
+                (cddr (assoc choice table)))))))
+    (hitl-plan-set-step-op
+     plan step new-op
+     (when all-matching
+       (lambda (candidate)
+         (let ((cop (hitl-plan-step-op candidate)))
+           (and cop orig-op
+                (eq (hitl-plan-op-name cop) (hitl-plan-op-name orig-op))
+                (equal (hitl-plan-op-args cop) (hitl-plan-op-args orig-op)))))))
+    (hitl-plan-ui--render plan)
+    (hitl-plan-ui--update-indicator)))
 
 (defun hitl-plan-ui--prompt-step-notes (plan)
   "Prompt for a note for each pending step of PLAN, then save PLAN.
@@ -719,6 +774,7 @@ For callers (such as the MCP tools) that change PLAN outside the buffer."
   "u"       #'hitl-plan-ui-toggle-skip
   "S"       #'hitl-plan-ui-skip-all
   "A"       #'hitl-plan-ui-select-all
+  "e"       #'hitl-plan-ui-edit-step
   "a"       #'hitl-plan-ui-add-op
   "n"       #'hitl-plan-ui-edit-note
   "L"       #'hitl-plan-ui-cycle-log-notes
