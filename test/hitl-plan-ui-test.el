@@ -800,5 +800,42 @@
                        (mapcar (lambda (s) (hitl-plan-op-args (hitl-plan-step-op s)))
                                (hitl-plan-steps plan))))))))
 
+(ert-deftest hitl-plan-ui-test/collect-finish-advances-point-to-first-pending ()
+  "Refreshing after a `collect' step finishes moves point off the done step."
+  (hitl-plan-ui-test--with-env
+    (require 'hitl-plan-collect)
+    (hitl-plan-register-collect 'stub :collectors '(hitl-plan-ui-test--collect))
+    (cl-letf (((symbol-function 'hitl-plan-ui-test--collect)
+               (lambda () '((:file "a.org" :name "Alpha")
+                            (:file "b.org" :name "Beta")))))
+      (let* ((plan (hitl-plan-create-collecting
+                    :domain 'stub :collector 'hitl-plan-ui-test--collect
+                    :op 'mark :label "scan"))
+             (buf (hitl-plan-review plan nil)))
+        (hitl-plan-collect-start plan)
+        (let ((deadline (+ (float-time) 2)))
+          (while (and (eq 'waiting (hitl-plan-step-status (car (hitl-plan-steps plan))))
+                      (< (float-time) deadline))
+            (sit-for 0.02)))
+        (with-current-buffer buf
+          (let ((step (get-text-property (line-beginning-position) 'hitl-plan-step)))
+            (should step)
+            (should (= 2 (hitl-plan-step-id step)))
+            (should (eq 'pending (hitl-plan-step-status step)))
+            (hitl-plan-ui-toggle-skip)
+            (should (eq 'skipped (hitl-plan-step-status step)))))))))
+
+(ert-deftest hitl-plan-ui-test/review-partially-done-plan-lands-on-first-pending ()
+  "Opening a partially-complete plan places point on the first actionable step."
+  (hitl-plan-ui-test--with-env
+    (let* ((plan (hitl-plan-ui-test--plan 'paused))
+           (steps (hitl-plan-steps plan)))
+      (setf (hitl-plan-step-status (car steps)) 'done)
+      (with-current-buffer (hitl-plan-review plan nil)
+        (let ((step (get-text-property (line-beginning-position) 'hitl-plan-step)))
+          (should step)
+          (should (= 2 (hitl-plan-step-id step)))
+          (should (eq 'pending (hitl-plan-step-status step))))))))
+
 (provide 'hitl-plan-ui-test)
 ;;; hitl-plan-ui-test.el ends here

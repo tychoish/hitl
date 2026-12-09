@@ -252,14 +252,19 @@ group renders as one short line.")
     (call-interactively (nth 2 (map-elt table choice)))))
 
 (defun hitl-plan-ui--render (plan)
-  "Render PLAN into the current buffer, keeping point on the same step."
+  "Render PLAN into the current buffer, keeping point on the same step.
+When opening a partially-complete plan or refreshing after a `collect'
+step finishes, lands on the first actionable step instead of a done one."
   (let* ((inhibit-read-only t)
          (prev (get-text-property (line-beginning-position) 'hitl-plan-step))
          (prev-id (and prev (hitl-plan-step-id prev)))
+         (prev-collected-p (and prev
+                                (plist-get (hitl-plan-step-target prev) :collect)
+                                (eq (hitl-plan-step-status prev) 'done)))
          (domain (hitl-plan-domain plan))
          (ops (hitl-plan-ops plan))
          (multi (> (length ops) 1))
-         restore)
+         restore first-pending)
     (erase-buffer)
     (insert (propertize (format "HITL plan %s  [%s]%s\n"
                                 (hitl-plan-ui-clean-string (hitl-plan-id plan) 80)
@@ -337,9 +342,13 @@ group renders as one short line.")
       (dolist (step (hitl-plan-steps plan))
         (let ((start (point)))
           (insert (hitl-plan-ui--format-step plan step multi))
-          (when (and prev-id (eql prev-id (hitl-plan-step-id step)))
+          (when (and (null first-pending)
+                     (memq (hitl-plan-step-status step) '(pending skipped ready)))
+            (setq first-pending start))
+          (when (and prev-id (not prev-collected-p)
+                     (eql prev-id (hitl-plan-step-id step)))
             (setq restore start))))
-      (goto-char (or restore first-step))
+      (goto-char (or restore first-pending first-step))
       (hitl-plan-ui--update-directory))))
 
 ;;; Entry Points
