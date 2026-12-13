@@ -9,6 +9,12 @@
 (require 'hitl)
 (require 'hitl-mcp)
 
+(ert-deftest test-hitl-mcp/provider ()
+  "The HITL provider contributes the shared question and plan service."
+  (let ((mcpkit-registry nil))
+    (should (equal (hitl-mcp-provider) '(hitl)))
+    (should (mcpkit-get-service 'hitl))))
+
 (ert-deftest test-hitl-mcp/top-level-definition ()
   "Test that `hitl-mcp-service' is defined and has tools at load time."
   (should (mcpkit-service-p hitl-mcp-service))

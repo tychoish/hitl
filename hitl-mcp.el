@@ -158,6 +158,14 @@
 ;; Plan tools (plan_create, plan_execute, ...) register on the same service.
 (require 'hitl-plan-mcp)
 
+;;;###autoload
+(defun hitl-mcp-provider ()
+  "Register and return the shared HITL MCP service name."
+  (hitl-mcp-register)
+  '(hitl))
+
+;;;###autoload (add-hook 'mcpkit-provider-functions #'hitl-mcp-provider)
+
 ;; Backward compatibility alias for legacy mcpkit-ask
 (defalias 'mcpkit-register-ask-tools #'hitl-mcp-register)
 
