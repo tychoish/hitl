@@ -183,29 +183,63 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
            hitl-plan-ui-file-width)
           (hitl-plan-ui-clean-string (cdr cols)))))
 
-(defun hitl-plan-ui--format-step (plan step multi-op)
-  "Format STEP of PLAN as a propertized line.  MULTI-OP adds an op column."
+(defun hitl-plan-ui--step-widths (plan multi-op)
+  "Compute dynamic column widths plist for steps in PLAN.
+MULTI-OP includes the operation column width."
+  (let ((id-w 2)
+        (status-w 7)
+        (op-w 0)
+        (file-w 0))
+    (dolist (step (hitl-plan-steps plan))
+      (setq id-w (max id-w (min 6 (string-width
+                                   (hitl-plan-ui-clean-string
+                                    (hitl-plan-step-id step) 6)))))
+      (setq status-w (max status-w (min 7 (string-width
+                                           (hitl-plan-ui-clean-string
+                                            (hitl-plan-step-status step) 7)))))
+      (when multi-op
+        (let* ((op (hitl-plan-step-op step))
+               (desc (if op (hitl-plan-describe-op (hitl-plan-domain plan) op) "?")))
+          (setq op-w (max op-w (min 24 (string-width
+                                        (hitl-plan-ui-clean-string desc 24)))))))
+      (let ((file (car (hitl-plan-ui--format-target plan step))))
+        (setq file-w (max file-w (string-width file)))))
+    (list :id id-w :status status-w :op op-w :file file-w)))
+
+(defun hitl-plan-ui--format-step (plan step multi-op &optional widths)
+  "Format STEP of PLAN as a propertized line.
+MULTI-OP adds an op column.  Optional WIDTHS is a plist from
+`hitl-plan-ui--step-widths'."
   (let* ((status (hitl-plan-step-status step))
          (face (hitl-plan-ui--step-face status))
          (cols (hitl-plan-ui--format-target plan step))
          (msg (hitl-plan-step-message step))
          (note (hitl-plan-step-note step))
          (op (hitl-plan-step-op step))
-         (body (format "%3s [%-7s] %s%s %s"
+         (id-w (or (plist-get widths :id) 3))
+         (status-w (or (plist-get widths :status) 7))
+         (op-w (or (plist-get widths :op) 14))
+         (file-w (or (plist-get widths :file) hitl-plan-ui-file-width))
+         (id-fmt (format "%%%ds [%%-%ds] %%s%%s%%s%%s" id-w status-w))
+         (op-col (if multi-op
+                     (format (format "%%-%ds%s" op-w (if widths "  " " "))
+                             (hitl-plan-ui-clean-string
+                              (if op (hitl-plan-describe-op
+                                      (hitl-plan-domain plan) op)
+                                "?")
+                              op-w))
+                   ""))
+         (file (car cols))
+         (file-col (if (> file-w 0)
+                       (concat file (make-string (max 0 (- file-w (string-width file))) ?\s))
+                     ""))
+         (sep (if (> file-w 0) (if widths "  " " ") ""))
+         (body (format id-fmt
                        (hitl-plan-ui-clean-string (hitl-plan-step-id step) 6)
                        (hitl-plan-ui-clean-string status 7)
-                       (if multi-op
-                           (format "%-14s "
-                                   (hitl-plan-ui-clean-string
-                                    (if op (hitl-plan-describe-op
-                                            (hitl-plan-domain plan) op)
-                                      "?")
-                                    14))
-                         "")
-                       (let ((file (car cols)))
-                         (concat file (make-string (max 0 (- hitl-plan-ui-file-width
-                                                             (string-width file)))
-                                                   ?\s)))
+                       op-col
+                       file-col
+                       sep
                        (cdr cols))))
     (propertize
      (concat (propertize (pcase status
@@ -337,7 +371,7 @@ step finishes, lands on the first actionable step instead of a done one."
                               (if (and spec (hitl-plan-op-spec-order-last spec))
                                   " (order-last)" ""))))
                   ops)
-                 "   ")
+                 "\n             ")
               "none")
             "\n")
     (insert (format "Progress:    %d/%d done, %d pending, %d failed, %d skipped%s\n"
@@ -407,10 +441,11 @@ step finishes, lands on the first actionable step instead of a done one."
       (goto-char (point-min))
       (while (re-search-forward "^[[:alpha:]-]+:" nil t)
         (add-face-text-property (match-beginning 0) (match-end 0) 'bold)))
-    (let ((first-step (point)))
+    (let ((first-step (point))
+          (widths (hitl-plan-ui--step-widths plan multi)))
       (dolist (step (hitl-plan-steps plan))
         (let ((start (point)))
-          (insert (hitl-plan-ui--format-step plan step multi))
+          (insert (hitl-plan-ui--format-step plan step multi widths))
           (when (and (null active-pos)
                      (eq (hitl-plan-step-status step) 'active))
             (setq active-pos start

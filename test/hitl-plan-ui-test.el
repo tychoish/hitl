@@ -892,5 +892,27 @@
         (when (hitl-plan-async-running-p plan)
           (hitl-plan-async-cancel plan))))))
 
+(ert-deftest hitl-plan-ui-test/multiline-operations-and-tight-columns ()
+  "Operations render one per line and task columns shrink to content width."
+  (hitl-plan-ui-test--with-env
+    (hitl-plan-register-domain 'tight-ui
+      :resolve-target #'identity
+      :format-target (lambda (tgt) (cons (car tgt) (cdr tgt))))
+    (hitl-plan-register-op 'tight-ui 'refresh-archives
+      :describe (lambda () "refresh-archives")
+      :apply #'ignore)
+    (hitl-plan-register-op 'tight-ui 'upgrade
+      :describe (lambda () "upgrade")
+      :apply #'ignore)
+    (let ((plan (hitl-plan-create :domain 'tight-ui
+                                  :targets '(("archive" . "melpa"))
+                                  :ops '(refresh-archives))))
+      (hitl-plan-add-op plan 'upgrade '(("elpaish" . "hitl")))
+      (with-current-buffer (hitl-plan-review plan nil)
+        (let ((s (buffer-string)))
+          (should (string-match-p "Operations:  1\\. refresh-archives\n             2\\. upgrade\n" s))
+          (should (string-match-p "refresh-archives  archive  melpa" s))
+          (should (string-match-p "upgrade           elpaish  hitl" s)))))))
+
 (provide 'hitl-plan-ui-test)
 ;;; hitl-plan-ui-test.el ends here
