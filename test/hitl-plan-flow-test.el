@@ -446,5 +446,59 @@
       (hitl-plan-execute plan)
       (should (eq (hitl-plan-status plan) 'complete)))))
 
+(ert-deftest hitl-plan-flow-async-ordered-steps-suspend-and-resume ()
+  "Ordered plans execute asynchronously with suspend/resolve and step completion."
+  (hitl-plan-flow-test--with-env
+    (let ((finished nil))
+      (hitl-plan-register-domain 'flow-async
+        :resolve-target #'identity
+        :async-p t
+        :yield-delay 0.001)
+      (hitl-plan-register-op 'flow-async 'first
+        :apply (lambda ()
+                 (push 'first-start hitl-plan-flow-test--events)
+                 (hitl-plan-async "running first")))
+      (hitl-plan-register-op 'flow-async 'gate
+        :apply (lambda ()
+                 (push 'gate-wait hitl-plan-flow-test--events)
+                 (hitl-plan-suspend '(:kind confirm)))
+        :resume (lambda (response)
+                  (push (list 'gate-resumed response) hitl-plan-flow-test--events)
+                  t))
+      (hitl-plan-register-op 'flow-async 'last
+        :apply (lambda ()
+                 (push 'last-done hitl-plan-flow-test--events)
+                 t))
+      (let ((plan (hitl-plan-create :domain 'flow-async
+                                    :execution 'steps
+                                    :targets '((:id t1))
+                                    :ops '(first gate last))))
+        (hitl-plan-execute-async plan :on-finish (lambda (_p) (setq finished t)))
+        (let ((deadline (+ (float-time) 2)))
+          (while (and (not (eq 'active (hitl-plan-step-status (nth 0 (hitl-plan-steps plan)))))
+                      (< (float-time) deadline))
+            (accept-process-output nil 0.01)))
+        (should (eq 'active (hitl-plan-step-status (nth 0 (hitl-plan-steps plan)))))
+        (hitl-plan-complete-step plan 1 'done "ok")
+        ;; Next step is gate, which suspends and finishes the async session paused
+        (let ((deadline (+ (float-time) 2)))
+          (while (and (not finished) (< (float-time) deadline))
+            (accept-process-output nil 0.01)))
+        (should finished)
+        (should (eq 'paused (hitl-plan-status plan)))
+        (should (eq 'waiting (hitl-plan-step-status (nth 1 (hitl-plan-steps plan)))))
+        (should (eq 'pending (hitl-plan-step-status (nth 2 (hitl-plan-steps plan)))))
+        ;; Resolve gate and resume async execution
+        (setq finished nil)
+        (hitl-plan-resolve-step plan 2 'go)
+        (hitl-plan-execute-async plan :on-finish (lambda (_p) (setq finished t)))
+        (let ((deadline (+ (float-time) 2)))
+          (while (and (not finished) (< (float-time) deadline))
+            (accept-process-output nil 0.01)))
+        (should finished)
+        (should (eq 'complete (hitl-plan-status plan)))
+        (should (equal '(last-done (gate-resumed go) gate-wait first-start)
+                       hitl-plan-flow-test--events))))))
+
 (provide 'hitl-plan-flow-test)
 ;;; hitl-plan-flow-test.el ends here

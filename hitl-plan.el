@@ -68,6 +68,8 @@
 (require 'seq)
 (require 'subr-x)
 
+(declare-function hitl-plan-ui-refresh-plan "hitl-plan-ui" (plan))
+
 (defgroup hitl-plan nil
   "Resumable bulk action plans."
   :group 'tools
@@ -150,11 +152,14 @@ EXECUTION is `bulk' for operation batches, or `steps' for ordered workflows."
                               (:copier nil))
   "One target and operation pairing in a `hitl-plan'.
 OP is the `hitl-plan-op' (the same object held in the plan's ops).
-STATUS is one of `pending', `done', `failed', `skipped', or a domain-chosen
-terminal status such as `missing' (see `hitl-plan-domain' UNRESOLVED-STATUS).
-Ordered plans also use `waiting' and `ready'.  REQUEST and RESPONSE hold
-suspension data.  HISTORY records transitions, including prior failures."
-  id target op (status 'pending) note message request response history)
+STATUS is one of `pending', `active', `done', `failed', `skipped', or a
+domain-chosen terminal status such as `missing' (see `hitl-plan-domain'
+UNRESOLVED-STATUS).  Ordered plans also use `waiting' and `ready'.
+REQUEST and RESPONSE hold suspension data.  HISTORY records transitions,
+including prior failures.  DURATION records elapsed seconds and META
+holds optional domain-specific step telemetry."
+  id target op (status 'pending) note message request response history
+  duration meta)
 
 (cl-defstruct (hitl-plan-op-spec (:constructor hitl-plan-op-spec--make)
                                  (:copier nil))
@@ -179,12 +184,15 @@ data; AFTER-STEPS-ADDED is (lambda (PLAN NEW-STEPS)) run by `hitl-plan-create'
 and `hitl-plan-add-op' after steps are added and before the save.
 SANITIZE-TARGET is (lambda (TARGET)) returning a trustworthy replacement for
 a caller-supplied TARGET, or signalling an error; the MCP tools apply it to
-explicit targets so an agent cannot show one thing and act on another."
+explicit targets so an agent cannot show one thing and act on another.
+ASYNC-P, YIELD-DELAY, CONCURRENCY, CANCEL-STEP, and FORMAT-SUMMARY
+configure cooperative asynchronous execution and live progress display."
   name label resolve-target capture-target format-target visit-target
   build-batch rebuild-batch lock-batch unlock-batch driver inject-note
   unresolved-status unresolved-message accept-buffer
   directory migrate-plist after-steps-added sanitize-target
-  target-directory regenerate recover-step after-reset step-alternatives)
+  target-directory regenerate recover-step after-reset step-alternatives
+  async-p yield-delay concurrency cancel-step format-summary)
 
 (defvar hitl-plan--store (make-hash-table :test #'equal)
   "In-memory cache of `hitl-plan' objects keyed by ID.
@@ -211,10 +219,26 @@ explicit ID that is already cached or saved in its target directory.")
 (defvar hitl-plan--active-plans nil
   "Dynamically bound list of (ID . DIRECTORY) keys currently executing.")
 
+(defvar hitl-plan--async-sessions (make-hash-table :test #'equal)
+  "Active cooperative async plan sessions keyed by (ID . DIRECTORY).")
+
+(defun hitl-plan--session-key (plan)
+  "Return the active session key for PLAN."
+  (cons (hitl-plan-id plan) (hitl-plan--directory plan)))
+
+(defun hitl-plan-async-session (plan)
+  "Return the active async session for PLAN, or nil."
+  (when (hitl-plan-p plan)
+    (map-elt hitl-plan--async-sessions (hitl-plan--session-key plan))))
+
+(defun hitl-plan-async-running-p (plan)
+  "Return non-nil when PLAN has an active asynchronous execution session."
+  (not (null (hitl-plan-async-session plan))))
+
 (defun hitl-plan--active-p (plan)
   "Return non-nil when PLAN's ID and store are executing in this Emacs."
-  (member (cons (hitl-plan-id plan) (hitl-plan--directory plan))
-          hitl-plan--active-plans))
+  (or (member (hitl-plan--session-key plan) hitl-plan--active-plans)
+      (hitl-plan-async-running-p plan)))
 
 ;;; Trust Origin
 
@@ -253,7 +277,8 @@ sets by queueing the plan interactively (see
           unresolved-status unresolved-message accept-buffer
           directory migrate-plist after-steps-added sanitize-target
           target-directory regenerate recover-step after-reset
-          step-alternatives)
+          step-alternatives async-p yield-delay concurrency cancel-step
+          format-summary)
   "Register (or replace) target domain NAME and return its struct.
 The keyword arguments LABEL (default: the symbol name), RESOLVE-TARGET,
 CAPTURE-TARGET, FORMAT-TARGET, VISIT-TARGET, BUILD-BATCH, REBUILD-BATCH,
@@ -266,6 +291,10 @@ REGENERATE takes a plan and returns fresh targets for its operations.
 RECOVER-STEP takes a plan and failed step and dispatches a recovery action.
 AFTER-RESET takes a plan and its reset steps to clear domain-specific state.
 STEP-ALTERNATIVES takes a plan and step and returns candidate ops.
+ASYNC-P enables cooperative timer-driven execution by default; YIELD-DELAY
+sets default inter-step seconds and CONCURRENCY sets default concurrent
+in-flight steps.  CANCEL-STEP takes (PLAN STEP) to abort an active step.
+FORMAT-SUMMARY takes PLAN and returns extra summary lines or pairs.
 Domains are kept in registration order (re-registering keeps a
 domain's place), which breaks ties whenever several domains match, for
 example two domains sharing one :directory store."
@@ -287,7 +316,10 @@ example two domains sharing one :directory store."
             :sanitize-target sanitize-target
             :target-directory target-directory :regenerate regenerate
             :recover-step recover-step :after-reset after-reset
-            :step-alternatives step-alternatives)
+            :step-alternatives step-alternatives
+            :async-p async-p :yield-delay yield-delay
+            :concurrency concurrency :cancel-step cancel-step
+            :format-summary format-summary)
            hitl-plan--domain-registry))
 
 (defun hitl-plan-in-domain-p (plan name)
@@ -563,18 +595,23 @@ the file would not load back."
                                           :args (hitl-plan-op-args op)))
                        ops)
           :steps (mapcar (lambda (step)
-                           (list :id (hitl-plan-step-id step)
-                                 :target (hitl-plan-step-target step)
-                                 :op-index (or (seq-position ops (hitl-plan-step-op step) #'eq)
-                                               (error "Step %S of plan %s has no operation in the plan"
-                                                      (hitl-plan-step-id step)
-                                                      (hitl-plan-id plan)))
-                                 :status (hitl-plan-step-status step)
-                                 :message (hitl-plan-step-message step)
-                                 :request (hitl-plan-step-request step)
-                                 :response (hitl-plan-step-response step)
-                                 :history (hitl-plan-step-history step)
-                                 :note (hitl-plan-step-note step)))
+                           (append
+                            (list :id (hitl-plan-step-id step)
+                                  :target (hitl-plan-step-target step)
+                                  :op-index (or (seq-position ops (hitl-plan-step-op step) #'eq)
+                                                (error "Step %S of plan %s has no operation in the plan"
+                                                       (hitl-plan-step-id step)
+                                                       (hitl-plan-id plan)))
+                                  :status (hitl-plan-step-status step)
+                                  :message (hitl-plan-step-message step)
+                                  :request (hitl-plan-step-request step)
+                                  :response (hitl-plan-step-response step)
+                                  :history (hitl-plan-step-history step)
+                                  :note (hitl-plan-step-note step))
+                            (when (hitl-plan-step-duration step)
+                              (list :duration (hitl-plan-step-duration step)))
+                            (when (hitl-plan-step-meta step)
+                              (list :meta (hitl-plan-step-meta step)))))
                          (hitl-plan-steps plan)))))
 
 (defun hitl-plan-from-plist (data &optional legacy-domain)
@@ -618,7 +655,9 @@ whose :op-index is missing or out of range."
                              :request (plist-get pl :request)
                              :response (plist-get pl :response)
                              :history (plist-get pl :history)
-                             :note (plist-get pl :note))))
+                             :note (plist-get pl :note)
+                             :duration (plist-get pl :duration)
+                             :meta (plist-get pl :meta))))
                         raw-steps)))
     (hitl-plan--make
      :id (plist-get data :id)
@@ -1012,7 +1051,8 @@ Running and discarded plans cannot be reset.  Agent approval is revoked."
                 (setf (hitl-plan-step-status step) 'pending
                       (hitl-plan-step-message step) nil
                       (hitl-plan-step-request step) nil
-                      (hitl-plan-step-response step) nil)
+                      (hitl-plan-step-response step) nil
+                      (hitl-plan-step-duration step) nil)
                 (hitl-plan--record-event plan step 'reset))
               steps)
       (setf (hitl-plan-status plan) 'draft
@@ -1287,6 +1327,26 @@ and skips `inject-note' and `hitl-plan-step-functions'."
   "Return non-nil if VALUE is a skip marker from `hitl-plan-skip'."
   (eq (car-safe value) :hitl-plan-skip))
 
+(defun hitl-plan-async (&optional detail)
+  "Return an async-in-flight marker for an operation `:apply' or `:resume'.
+When `:apply' returns this marker, `hitl-plan-run-step' marks the step
+`active' with optional DETAIL as its status message, deferring completion
+until `hitl-plan-complete-step' is called."
+  (cons :hitl-plan-async detail))
+
+(defun hitl-plan-async-p (value)
+  "Return non-nil if VALUE is an async marker from `hitl-plan-async'."
+  (eq (car-safe value) :hitl-plan-async))
+
+(defun hitl-plan-async-plan-p (plan)
+  "Return non-nil when PLAN uses cooperative asynchronous execution by default."
+  (when (hitl-plan-p plan)
+    (let ((meta (hitl-plan-metadata plan))
+          (dom (hitl-plan-get-domain (hitl-plan-domain plan))))
+      (if (plist-member meta :async)
+          (and (plist-get meta :async) t)
+        (and dom (hitl-plan-domain-async-p dom) t)))))
+
 (defun hitl-plan--unresolved (plan step)
   "Mark STEP of PLAN unresolvable using the domain's status and message."
   (let* ((domain (hitl-plan-get-domain (hitl-plan-domain plan)))
@@ -1377,7 +1437,8 @@ a ready step leaves it ready, so only RESUME is repeated."
                                  (apply (hitl-plan-op-spec-resume spec)
                                         (hitl-plan-step-response step) args))
                              (apply (hitl-plan-op-spec-apply spec) args)))
-                     (unless (hitl-plan-skip-p apply-res)
+                     (unless (or (hitl-plan-skip-p apply-res)
+                                 (hitl-plan-async-p apply-res))
                        (when-let* ((inject (and domain (hitl-plan-domain-inject-note domain)))
                                    (text (pcase (hitl-plan-log-notes plan)
                                            ('one (hitl-plan-note plan))
@@ -1386,13 +1447,22 @@ a ready step leaves it ready, so only RESUME is repeated."
                          (funcall inject text step plan))))))
                 (setq completed t))
               (when completed
-                (if (hitl-plan-skip-p apply-res)
-                    (let ((reason (cdr apply-res)))
-                      (setf (hitl-plan-step-status step) 'skipped
-                            (hitl-plan-step-message step)
-                            (cond ((null reason) nil)
-                                  ((stringp reason) (unless (string-empty-p reason) reason))
-                                  (t (format "%s" reason)))))
+                (cond
+                 ((hitl-plan-async-p apply-res)
+                  (let ((detail (cdr apply-res)))
+                    (setf (hitl-plan-step-status step) 'active
+                          (hitl-plan-step-message step)
+                          (cond ((null detail) nil)
+                                ((stringp detail) (unless (string-empty-p detail) detail))
+                                (t (format "%s" detail))))))
+                 ((hitl-plan-skip-p apply-res)
+                  (let ((reason (cdr apply-res)))
+                    (setf (hitl-plan-step-status step) 'skipped
+                          (hitl-plan-step-message step)
+                          (cond ((null reason) nil)
+                                ((stringp reason) (unless (string-empty-p reason) reason))
+                                (t (format "%s" reason))))))
+                 (t
                   (setf (hitl-plan-step-status step) 'done
                         (hitl-plan-step-message step) nil)
                   (condition-case herr
@@ -1402,7 +1472,7 @@ a ready step leaves it ready, so only RESUME is repeated."
                          (run-hook-with-args 'hitl-plan-step-functions step plan)))
                     (error
                      (setf (hitl-plan-step-message step)
-                           (format "step hook error: %s" (error-message-string herr))))))))
+                           (format "step hook error: %s" (error-message-string herr)))))))))
           (hitl-plan-suspension
            (setf (hitl-plan-step-status step) 'waiting
                  (hitl-plan-step-request step) (cadr err)
@@ -1620,7 +1690,463 @@ continues where this one stopped."
   (unless (seq-some (lambda (s) (memq (hitl-plan-step-status s) '(pending ready)))
                     (hitl-plan-steps plan))
     (user-error "Plan %s has no pending step" (hitl-plan-id plan)))
-  (hitl-plan-execute plan nil 1))
+  (if (hitl-plan-async-plan-p plan)
+      (hitl-plan-execute-async plan :limit 1)
+    (hitl-plan-execute plan nil 1)))
+
+;;; Cooperative Async Execution & Telemetry
+
+(cl-defstruct (hitl-plan--async-session
+               (:constructor hitl-plan--async-session-make)
+               (:copier nil))
+  "Runtime state for a cooperative asynchronous `hitl-plan' execution."
+  plan key only-op limit (attempted 0) before-done
+  yield-delay concurrency confirm-step pause-on-error
+  paused cancelled timer heartbeat active-steps
+  start-time end-time (active-time 0.0) span-start (wait-time 0.0)
+  on-finish)
+
+(defun hitl-plan--refresh-ui-safe (plan)
+  "Refresh PLAN's review buffer if `hitl-plan-ui-refresh-plan' is loaded."
+  (when (fboundp 'hitl-plan-ui-refresh-plan)
+    (hitl-plan-ui-refresh-plan plan)))
+
+(defun hitl-plan-async-paused-p (plan)
+  "Return non-nil when PLAN has a paused async execution session."
+  (when-let* ((session (hitl-plan-async-session plan)))
+    (hitl-plan--async-session-paused session)))
+
+(defun hitl-plan-async-stats (plan)
+  "Return live or last recorded async timing/settings plist for PLAN."
+  (if-let* ((session (hitl-plan-async-session plan)))
+      (let* ((now (or (hitl-plan--async-session-end-time session) (float-time)))
+             (wall (max 0.0 (- now (hitl-plan--async-session-start-time session))))
+             (span (hitl-plan--async-session-span-start session))
+             (active (+ (hitl-plan--async-session-active-time session)
+                        (if span (max 0.0 (- now span)) 0.0)))
+             (wait (max (hitl-plan--async-session-wait-time session)
+                        (max 0.0 (- wall active)))))
+        (list :running t
+              :paused (hitl-plan--async-session-paused session)
+              :wall-time wall
+              :active-time active
+              :wait-time wait
+              :delay (hitl-plan--async-session-yield-delay session)
+              :concurrency (hitl-plan--async-session-concurrency session)
+              :confirm (hitl-plan--async-session-confirm-step session)
+              :active-count (length (hitl-plan--async-session-active-steps session))))
+    (plist-get (hitl-plan-metadata plan) :async-stats)))
+
+(defun hitl-plan--async-save-stats (session)
+  "Persist timing and settings telemetry from SESSION onto its plan's metadata."
+  (let* ((plan (hitl-plan--async-session-plan session))
+         (now (or (hitl-plan--async-session-end-time session) (float-time)))
+         (wall (max 0.0 (- now (hitl-plan--async-session-start-time session))))
+         (span (hitl-plan--async-session-span-start session))
+         (active (+ (hitl-plan--async-session-active-time session)
+                    (if span (max 0.0 (- now span)) 0.0)))
+         (wait (max (hitl-plan--async-session-wait-time session)
+                    (max 0.0 (- wall active))))
+         (stats (list :running nil
+                      :paused nil
+                      :wall-time wall
+                      :active-time active
+                      :wait-time wait
+                      :delay (hitl-plan--async-session-yield-delay session)
+                      :concurrency (hitl-plan--async-session-concurrency session)
+                      :confirm (hitl-plan--async-session-confirm-step session)
+                      :active-count 0)))
+    (setf (hitl-plan-metadata plan)
+          (plist-put (copy-sequence (hitl-plan-metadata plan)) :async-stats stats))))
+
+(defun hitl-plan--async-next-step (session)
+  "Return the next runnable step for SESSION, or nil if none is ready."
+  (let* ((plan (hitl-plan--async-session-plan session))
+         (limit (hitl-plan--async-session-limit session))
+         (attempted (hitl-plan--async-session-attempted session))
+         (active (hitl-plan--async-session-active-steps session))
+         (concurrency (hitl-plan--async-session-concurrency session)))
+    (unless (or (hitl-plan--async-session-paused session)
+                (hitl-plan--async-session-cancelled session)
+                (and limit (>= attempted limit))
+                (>= (length active) concurrency))
+      (if (eq (hitl-plan-execution plan) 'steps)
+          (when (null active)
+            (let ((head (seq-find
+                         (lambda (candidate)
+                           (not (memq (hitl-plan-step-status candidate)
+                                      '(done skipped))))
+                         (hitl-plan-steps plan))))
+              (when (and head (memq (hitl-plan-step-status head) '(pending ready)))
+                head)))
+        (let* ((only-op (hitl-plan--async-session-only-op session))
+               (ops (if only-op
+                        (list only-op)
+                      (hitl-plan-order-ops (hitl-plan-domain plan)
+                                           (hitl-plan-ops plan))))
+               (steps (hitl-plan-steps plan))
+               found blocked)
+          (dolist (op ops)
+            (unless (or found blocked)
+              (let* ((op-steps (seq-filter (lambda (s) (eq (hitl-plan-step-op s) op)) steps))
+                     (pending (seq-find (lambda (s) (eq (hitl-plan-step-status s) 'pending)) op-steps))
+                     (in-flight (seq-some (lambda (s) (eq (hitl-plan-step-status s) 'active)) op-steps)))
+                (cond
+                 (pending (setq found pending))
+                 ;; Wait for active steps of an earlier op before starting a later op (e.g. :order-last).
+                 (in-flight (setq blocked t))))))
+          found)))))
+
+(defun hitl-plan--async-more-work-p (session)
+  "Return non-nil when SESSION still has runnable or active steps."
+  (let* ((limit (hitl-plan--async-session-limit session))
+         (attempted (hitl-plan--async-session-attempted session)))
+    (or (hitl-plan--async-session-active-steps session)
+        (and (not (hitl-plan--async-session-paused session))
+             (not (hitl-plan--async-session-cancelled session))
+             (or (null limit) (< attempted limit))
+             (hitl-plan--async-next-step session)))))
+
+(defun hitl-plan--async-finish (session)
+  "Finalize async SESSION, update PLAN status, run hooks, and invoke callback."
+  (let* ((plan (hitl-plan--async-session-plan session))
+         (key (hitl-plan--async-session-key session))
+         (now (float-time)))
+    (when-let* ((timer (hitl-plan--async-session-timer session)))
+      (cancel-timer timer)
+      (setf (hitl-plan--async-session-timer session) nil))
+    (when-let* ((hb (hitl-plan--async-session-heartbeat session)))
+      (cancel-timer hb)
+      (setf (hitl-plan--async-session-heartbeat session) nil))
+    (when-let* ((span (hitl-plan--async-session-span-start session)))
+      (cl-incf (hitl-plan--async-session-active-time session) (max 0.0 (- now span)))
+      (setf (hitl-plan--async-session-span-start session) nil))
+    (setf (hitl-plan--async-session-end-time session) now)
+    (map-delete hitl-plan--async-sessions key)
+    (let ((hitl-plan-restricted (or hitl-plan-restricted (hitl-plan-origin-mcp-p plan))))
+      (hitl-plan--run-after-apply plan (hitl-plan--async-session-before-done session)))
+    (unless (eq (hitl-plan-status plan) 'discarded)
+      (setf (hitl-plan-status plan)
+            (if (or (hitl-plan--async-session-paused session)
+                    (hitl-plan--async-session-cancelled session)
+                    (seq-some
+                     (lambda (step)
+                       (if (eq (hitl-plan-execution plan) 'steps)
+                           (not (memq (hitl-plan-step-status step) '(done skipped)))
+                         (memq (hitl-plan-step-status step) '(pending active))))
+                     (hitl-plan-steps plan)))
+                'paused
+              'complete))
+      (hitl-plan--async-save-stats session)
+      (hitl-plan-save plan))
+    (hitl-plan--refresh-ui-safe plan)
+    (when-let* ((cb (hitl-plan--async-session-on-finish session)))
+      (funcall cb plan))))
+
+(defun hitl-plan--async-schedule (session &optional delay-override)
+  "Schedule the next tick for async SESSION after DELAY-OVERRIDE or yield delay."
+  (unless (or (hitl-plan--async-session-timer session)
+              (hitl-plan--async-session-paused session)
+              (hitl-plan--async-session-cancelled session))
+    (let ((delay (max 0.0 (or delay-override
+                              (hitl-plan--async-session-yield-delay session)
+                              0.005))))
+      (setf (hitl-plan--async-session-timer session)
+            (run-at-time delay nil #'hitl-plan--async-tick session)))))
+
+(defun hitl-plan--async-tick (session)
+  "Run one cooperative step tick for async SESSION."
+  (setf (hitl-plan--async-session-timer session) nil)
+  (let ((plan (hitl-plan--async-session-plan session)))
+    (cond
+     ((not (eq session (hitl-plan-async-session plan))) nil)
+     ((or (hitl-plan--async-session-paused session)
+          (hitl-plan--async-session-cancelled session))
+      (when (null (hitl-plan--async-session-active-steps session))
+        (hitl-plan--async-finish session)))
+     (t
+      (let ((step (hitl-plan--async-next-step session)))
+        (if (null step)
+            (when (null (hitl-plan--async-session-active-steps session))
+              (hitl-plan--async-finish session))
+          (let ((proceed t))
+            (when (hitl-plan--async-session-confirm-step session)
+              (let ((wait-t0 (float-time))
+                    (dom (hitl-plan-get-domain (hitl-plan-domain plan))))
+                (setq proceed
+                      (y-or-n-p
+                       (format "Proceed with step %s (%s)? "
+                               (hitl-plan-step-id step)
+                               (or (when-let* ((fmt (and dom (hitl-plan-domain-format-target dom)))
+                                               (cols (ignore-errors (funcall fmt (hitl-plan-step-target step)))))
+                                     (cdr cols))
+                                   (hitl-plan-op-name (hitl-plan-step-op step))))))
+                (cl-incf (hitl-plan--async-session-wait-time session)
+                         (max 0.0 (- (float-time) wait-t0)))))
+            (if (not proceed)
+                (progn
+                  (setf (hitl-plan--async-session-paused session) t)
+                  (if (null (hitl-plan--async-session-active-steps session))
+                      (hitl-plan--async-finish session)
+                    (hitl-plan--refresh-ui-safe plan)))
+              (let* ((t0 (float-time))
+                     (hitl-plan-restricted (or hitl-plan-restricted (hitl-plan-origin-mcp-p plan)))
+                     (status nil))
+                (unless (hitl-plan--async-session-span-start session)
+                  (setf (hitl-plan--async-session-span-start session) t0))
+                (cl-incf (hitl-plan--async-session-attempted session))
+                (setq status (hitl-plan-run-step plan step (hitl-plan-step-op step)))
+                (let ((now (float-time)))
+                  (if (eq status 'active)
+                      (push (cons (hitl-plan-step-id step) t0)
+                            (hitl-plan--async-session-active-steps session))
+                    (setf (hitl-plan-step-duration step) (max 0.0 (- now t0)))
+                    (hitl-plan-save plan)
+                    (when (null (hitl-plan--async-session-active-steps session))
+                      (when-let* ((span (hitl-plan--async-session-span-start session)))
+                        (cl-incf (hitl-plan--async-session-active-time session)
+                                 (max 0.0 (- now span)))
+                        (setf (hitl-plan--async-session-span-start session) nil)))
+                    (when (and (eq status 'failed)
+                               (hitl-plan--async-session-pause-on-error session))
+                      (setf (hitl-plan--async-session-paused session) t))))
+                (hitl-plan--refresh-ui-safe plan)
+                (cond
+                 ((hitl-plan--async-more-work-p session)
+                  (hitl-plan--async-schedule session (when (eq status 'active) 0.0)))
+                 ((null (hitl-plan--async-session-active-steps session))
+                  (hitl-plan--async-finish session))))))))))))
+
+(defun hitl-plan--find-step (plan step-id)
+  "Return the step with STEP-ID in PLAN, or signal `user-error'."
+  (or (seq-find (lambda (step) (eql (hitl-plan-step-id step) step-id))
+                (hitl-plan-steps plan))
+      (user-error "Plan %s has no step %S" (hitl-plan-id plan) step-id)))
+
+(defun hitl-plan-complete-step (plan step-id status &optional message meta request)
+  "Complete in-flight async STEP-ID of PLAN with STATUS and optional metadata.
+MESSAGE, META, and REQUEST provide completion details.  STATUS is one of
+`done', `failed', `skipped', or `waiting'.  Returns the updated step or
+nil when STEP-ID is no longer `active'."
+  (let ((step (hitl-plan--find-step plan step-id)))
+    (when (eq (hitl-plan-step-status step) 'active)
+      (let* ((session (hitl-plan-async-session plan))
+             (dom-name (hitl-plan-domain plan))
+             (domain (hitl-plan-get-domain dom-name))
+             (op (hitl-plan-step-op step))
+             (now (float-time))
+             (active-entry (and session (assq step-id (hitl-plan--async-session-active-steps session))))
+             (t0 (or (cdr active-entry) (plist-get (hitl-plan-step-meta step) :start-time)))
+             (resolved (hitl-plan--resolve plan step))
+             (hitl-plan-current-plan plan)
+             (hitl-plan-current-step step)
+             (hitl-plan-current-op op)
+             (hitl-plan-current-target resolved)
+             (hitl-plan-restricted (or hitl-plan-restricted (hitl-plan-origin-mcp-p plan))))
+        (when t0
+          (setf (hitl-plan-step-duration step) (max 0.0 (- now t0))))
+        (when meta
+          (setf (hitl-plan-step-meta step)
+                (let ((merged (copy-sequence (hitl-plan-step-meta step))))
+                  (while meta
+                    (let ((k (pop meta))
+                          (v (pop meta)))
+                      (setq merged (plist-put merged k v))))
+                  merged)))
+        (setf (hitl-plan-step-status step) status
+              (hitl-plan-step-message step)
+              (when (and message (not (string-empty-p (format "%s" message))))
+                (format "%s" message)))
+        (when (eq status 'waiting)
+          (setf (hitl-plan-step-request step) request
+                (hitl-plan-step-response step) nil))
+        (when (eq status 'done)
+          (when-let* ((inject (and domain (hitl-plan-domain-inject-note domain)))
+                      (text (pcase (hitl-plan-log-notes plan)
+                              ('one (hitl-plan-note plan))
+                              ('each (hitl-plan-step-note step))))
+                      ((not (string-empty-p text))))
+            (hitl-plan--call-at resolved (lambda () (funcall inject text step plan))))
+          (condition-case herr
+              (hitl-plan--call-at
+               resolved
+               (lambda ()
+                 (run-hook-with-args 'hitl-plan-step-functions step plan)))
+            (error
+             (setf (hitl-plan-step-message step)
+                   (format "step hook error: %s" (error-message-string herr))))))
+        (when (markerp resolved)
+          (set-marker resolved nil))
+        (hitl-plan--record-event plan step status 'async)
+        (hitl-plan-save plan)
+        (when session
+          (setf (hitl-plan--async-session-active-steps session)
+                (assq-delete-all step-id (hitl-plan--async-session-active-steps session)))
+          (when (and (null (hitl-plan--async-session-active-steps session))
+                     (hitl-plan--async-session-span-start session))
+            (cl-incf (hitl-plan--async-session-active-time session)
+                     (max 0.0 (- now (hitl-plan--async-session-span-start session))))
+            (setf (hitl-plan--async-session-span-start session) nil))
+          (when (and (eq status 'failed)
+                     (hitl-plan--async-session-pause-on-error session))
+            (setf (hitl-plan--async-session-paused session) t))
+          (hitl-plan--refresh-ui-safe plan)
+          (cond
+           ((hitl-plan--async-more-work-p session)
+            (hitl-plan--async-schedule session))
+           ((null (hitl-plan--async-session-active-steps session))
+            (hitl-plan--async-finish session))))
+        (unless session
+          (hitl-plan--refresh-ui-safe plan))
+        step))))
+
+(cl-defun hitl-plan-execute-async
+    (plan &key only-op limit yield-delay concurrency confirm-step pause-on-error on-finish)
+  "Execute pending steps of PLAN cooperatively on timers and return PLAN.
+ONLY-OP, LIMIT, YIELD-DELAY, CONCURRENCY, CONFIRM-STEP, PAUSE-ON-ERROR,
+and ON-FINISH configure execution.  Does not block Emacs between steps."
+  (unless (memq (hitl-plan-execution plan) '(bulk steps))
+    (user-error "Unknown plan execution mode: %S" (hitl-plan-execution plan)))
+  (when (and limit (not (and (integerp limit) (> limit 0))))
+    (user-error "Execution limit must be a positive integer"))
+  (when (and only-op (eq (hitl-plan-execution plan) 'steps))
+    (user-error "Cannot filter operations in an ordered plan"))
+  (when (hitl-plan--active-p plan)
+    (user-error "Plan %s is already running" (hitl-plan-id plan)))
+  (pcase (hitl-plan-status plan)
+    ('discarded (user-error "Plan %s is discarded" (hitl-plan-id plan)))
+    ('complete (user-error "Plan %s is already complete" (hitl-plan-id plan))))
+  (let* ((dom (hitl-plan-get-domain (hitl-plan-domain plan)))
+         (meta (hitl-plan-metadata plan))
+         (eff-delay (max 0.0 (float (or yield-delay
+                                        (plist-get meta :yield-delay)
+                                        (and dom (hitl-plan-domain-yield-delay dom))
+                                        0.005))))
+         (eff-conc (max 1 (truncate (or concurrency
+                                        (plist-get meta :concurrency)
+                                        (and dom (hitl-plan-domain-concurrency dom))
+                                        1))))
+         (eff-confirm (if confirm-step t (plist-get meta :confirm-step)))
+         (eff-pause-err (if (plist-member meta :pause-on-error)
+                            (plist-get meta :pause-on-error)
+                          (or pause-on-error (eq (hitl-plan-execution plan) 'steps))))
+         (key (hitl-plan--session-key plan))
+         (before-done (seq-filter (lambda (s) (eq (hitl-plan-step-status s) 'done))
+                                  (hitl-plan-steps plan)))
+         (session (hitl-plan--async-session-make
+                   :plan plan
+                   :key key
+                   :only-op only-op
+                   :limit limit
+                   :before-done before-done
+                   :yield-delay eff-delay
+                   :concurrency eff-conc
+                   :confirm-step eff-confirm
+                   :pause-on-error eff-pause-err
+                   :start-time (float-time)
+                   :on-finish on-finish)))
+    (setf (hitl-plan-status plan) 'running)
+    (hitl-plan-save plan)
+    (setf (map-elt hitl-plan--async-sessions key) session)
+    (unless noninteractive
+      (setf (hitl-plan--async-session-heartbeat session)
+            (run-at-time 1 1
+                         (lambda ()
+                           (if (eq session (hitl-plan-async-session plan))
+                               (hitl-plan--refresh-ui-safe plan)
+                             (when-let* ((hb (hitl-plan--async-session-heartbeat session)))
+                               (cancel-timer hb)
+                               (setf (hitl-plan--async-session-heartbeat session) nil)))))))
+    (hitl-plan--refresh-ui-safe plan)
+    (hitl-plan--async-schedule session 0.0)
+    plan))
+
+(defun hitl-plan-async-pause (plan)
+  "Pause an active cooperative async execution of PLAN."
+  (let ((session (or (hitl-plan-async-session plan)
+                     (user-error "Plan %s has no active async session" (hitl-plan-id plan)))))
+    (when-let* ((timer (hitl-plan--async-session-timer session)))
+      (cancel-timer timer)
+      (setf (hitl-plan--async-session-timer session) nil))
+    (setf (hitl-plan--async-session-paused session) t)
+    (if (null (hitl-plan--async-session-active-steps session))
+        (hitl-plan--async-finish session)
+      (hitl-plan--refresh-ui-safe plan))
+    plan))
+
+(defun hitl-plan-async-resume (plan)
+  "Resume a paused async execution session of PLAN."
+  (let ((session (or (hitl-plan-async-session plan)
+                     (user-error "Plan %s has no active async session" (hitl-plan-id plan)))))
+    (setf (hitl-plan--async-session-paused session) nil)
+    (hitl-plan--refresh-ui-safe plan)
+    (cond
+     ((hitl-plan--async-more-work-p session)
+      (hitl-plan--async-schedule session 0.0))
+     ((null (hitl-plan--async-session-active-steps session))
+      (hitl-plan--async-finish session)))
+    plan))
+
+(defun hitl-plan-async-cancel (plan &optional reason)
+  "Cancel an active async execution of PLAN with optional REASON."
+  (when-let* ((session (hitl-plan-async-session plan)))
+    (when-let* ((timer (hitl-plan--async-session-timer session)))
+      (cancel-timer timer)
+      (setf (hitl-plan--async-session-timer session) nil))
+    (setf (hitl-plan--async-session-cancelled session) t
+          (hitl-plan--async-session-paused session) nil)
+    (let* ((dom (hitl-plan-get-domain (hitl-plan-domain plan)))
+           (cancel-fn (and dom (hitl-plan-domain-cancel-step dom)))
+           (msg (or reason "cancelled")))
+      (dolist (entry (copy-sequence (hitl-plan--async-session-active-steps session)))
+        (let ((step (hitl-plan--find-step plan (car entry))))
+          (when cancel-fn
+            (ignore-errors (funcall cancel-fn plan step)))
+          (when (eq (hitl-plan-step-status step) 'active)
+            (setf (hitl-plan-step-status step) 'failed
+                  (hitl-plan-step-message step) msg)
+            (hitl-plan--record-event plan step 'cancelled 'async))))
+      (setf (hitl-plan--async-session-active-steps session) nil))
+    (hitl-plan--async-finish session))
+  plan)
+
+(defun hitl-plan-async-set-yield-delay (plan delay)
+  "Set inter-step yield DELAY in seconds for PLAN's async execution."
+  (let ((new-delay (max 0.0 (float delay))))
+    (setf (hitl-plan-metadata plan)
+          (plist-put (copy-sequence (hitl-plan-metadata plan)) :yield-delay new-delay))
+    (when-let* ((session (hitl-plan-async-session plan)))
+      (setf (hitl-plan--async-session-yield-delay session) new-delay)
+      (when-let* ((timer (hitl-plan--async-session-timer session)))
+        (cancel-timer timer)
+        (setf (hitl-plan--async-session-timer session) nil)
+        (hitl-plan--async-schedule session new-delay)))
+    (hitl-plan--refresh-ui-safe plan)
+    new-delay))
+
+(defun hitl-plan-async-set-concurrency (plan concurrency)
+  "Set max CONCURRENCY for PLAN's async execution."
+  (let ((new-conc (max 1 (truncate concurrency))))
+    (setf (hitl-plan-metadata plan)
+          (plist-put (copy-sequence (hitl-plan-metadata plan)) :concurrency new-conc))
+    (when-let* ((session (hitl-plan-async-session plan)))
+      (setf (hitl-plan--async-session-concurrency session) new-conc)
+      (when (and (not (hitl-plan--async-session-paused session))
+                 (not (hitl-plan--async-session-cancelled session))
+                 (hitl-plan--async-next-step session))
+        (hitl-plan--async-schedule session 0.0)))
+    (hitl-plan--refresh-ui-safe plan)
+    new-conc))
+
+(defun hitl-plan-async-set-confirm (plan confirm-p)
+  "Set intermediate confirmation CONFIRM-P for PLAN's async execution."
+  (let ((flag (and confirm-p t)))
+    (setf (hitl-plan-metadata plan)
+          (plist-put (copy-sequence (hitl-plan-metadata plan)) :confirm-step flag))
+    (when-let* ((session (hitl-plan-async-session plan)))
+      (setf (hitl-plan--async-session-confirm-step session) flag))
+    (hitl-plan--refresh-ui-safe plan)
+    flag))
 
 ;;; Summary (JSON-ready, for MCP)
 

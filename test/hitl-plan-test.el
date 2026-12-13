@@ -1352,5 +1352,99 @@
         (should (equal '((t1 "B") (t2 alt "Z")) (nreverse applied)))
         (should-error (hitl-plan-set-step-op plan s1 '(act "A")) :type 'user-error)))))
 
+(ert-deftest hitl-plan-test-async-cooperative-yielding-and-order-last ()
+  "Cooperative async execution yields between steps and respects :order-last barriers."
+  (hitl-plan-test--with-env
+    (let ((events nil)
+          (in-flight nil)
+          (finished nil))
+      (hitl-plan-register-domain 'async-dom
+        :resolve-target #'identity
+        :async-p t
+        :yield-delay 0.001
+        :concurrency 2)
+      (hitl-plan-register-op 'async-dom 'work
+        :apply (lambda ()
+                 (let ((plan hitl-plan-current-plan)
+                       (step-id (hitl-plan-step-id hitl-plan-current-step))
+                       (tgt hitl-plan-current-target))
+                   (push (list 'start tgt) events)
+                   (push (cons plan step-id) in-flight)
+                   (hitl-plan-async (format "working on %s" tgt)))))
+      (hitl-plan-register-op 'async-dom 'finish
+        :order-last t
+        :apply (lambda ()
+                 (push (list 'finish hitl-plan-current-target) events)
+                 t))
+      (let ((plan (hitl-plan-create :domain 'async-dom
+                                    :targets '(a b c)
+                                    :ops '(work finish))))
+        (should (hitl-plan-async-plan-p plan))
+        (hitl-plan-execute-async plan :on-finish (lambda (_p) (setq finished t)))
+        ;; Wait for initial 2 concurrent active steps
+        (let ((deadline (+ (float-time) 2)))
+          (while (and (< (length in-flight) 2) (< (float-time) deadline))
+            (accept-process-output nil 0.01)))
+        (should (= 2 (length in-flight)))
+        ;; Finish must not run until all work steps complete
+        (should-not (seq-some (lambda (e) (eq (car e) 'finish)) events))
+        ;; Complete first two steps
+        (dolist (pair (nreverse in-flight))
+          (hitl-plan-complete-step (car pair) (cdr pair) 'done "ok"))
+        (setq in-flight nil)
+        ;; Third work step dispatches next
+        (let ((deadline (+ (float-time) 2)))
+          (while (and (< (length in-flight) 1) (< (float-time) deadline))
+            (accept-process-output nil 0.01)))
+        (should (= 1 (length in-flight)))
+        (should-not (seq-some (lambda (e) (eq (car e) 'finish)) events))
+        (hitl-plan-complete-step (caar in-flight) (cdar in-flight) 'done "ok")
+        ;; Now finish steps run cooperatively
+        (let ((deadline (+ (float-time) 2)))
+          (while (and (not finished) (< (float-time) deadline))
+            (accept-process-output nil 0.01)))
+        (should finished)
+        (should (eq 'complete (hitl-plan-status plan)))
+        (should (= 6 (seq-count (lambda (s) (eq 'done (hitl-plan-step-status s)))
+                                (hitl-plan-steps plan))))
+        (should (hitl-plan-async-stats plan))))))
+
+(ert-deftest hitl-plan-test-async-pause-resume-and-cancel ()
+  "Async execution supports pause, resume, and cancel with :cancel-step."
+  (hitl-plan-test--with-env
+    (let ((cancelled-targets nil)
+          (finished nil))
+      (hitl-plan-register-domain 'async-ctl
+        :resolve-target #'identity
+        :async-p t
+        :yield-delay 0.01
+        :concurrency 1
+        :cancel-step (lambda (_plan step)
+                       (push (hitl-plan-step-target step) cancelled-targets)))
+      (hitl-plan-register-op 'async-ctl 'step
+        :apply (lambda ()
+                 (if (eq hitl-plan-current-target 'b)
+                     (hitl-plan-async "waiting")
+                   t)))
+      (let ((plan (hitl-plan-create :domain 'async-ctl
+                                    :targets '(a b c)
+                                    :ops '(step))))
+        (hitl-plan-execute-async plan :on-finish (lambda (_p) (setq finished t)))
+        (let ((deadline (+ (float-time) 2)))
+          (while (and (not (eq 'active (hitl-plan-step-status (nth 1 (hitl-plan-steps plan)))))
+                      (< (float-time) deadline))
+            (accept-process-output nil 0.01)))
+        (should (eq 'done (hitl-plan-step-status (nth 0 (hitl-plan-steps plan)))))
+        (should (eq 'active (hitl-plan-step-status (nth 1 (hitl-plan-steps plan)))))
+        (hitl-plan-async-pause plan)
+        (should (hitl-plan-async-paused-p plan))
+        (hitl-plan-async-cancel plan "aborted")
+        (should finished)
+        (should (equal '(b) cancelled-targets))
+        (should (eq 'paused (hitl-plan-status plan)))
+        (should (eq 'failed (hitl-plan-step-status (nth 1 (hitl-plan-steps plan)))))
+        (should (equal "aborted" (hitl-plan-step-message (nth 1 (hitl-plan-steps plan)))))
+        (should (eq 'pending (hitl-plan-step-status (nth 2 (hitl-plan-steps plan)))))))))
+
 (provide 'hitl-plan-test)
 ;;; hitl-plan-test.el ends here
