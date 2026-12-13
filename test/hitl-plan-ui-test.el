@@ -837,5 +837,60 @@
           (should (= 2 (hitl-plan-step-id step)))
           (should (eq 'pending (hitl-plan-step-status step))))))))
 
+(ert-deftest hitl-plan-ui-test/async-live-progress-auto-scroll-and-kill-guard ()
+  "Async plans render telemetry, auto-scroll to active step, and guard buffer kill."
+  (hitl-plan-ui-test--with-env
+    (hitl-plan-register-domain 'async-ui
+      :resolve-target #'identity
+      :format-target (lambda (tgt) (cons "pkg" (format "%s" tgt)))
+      :format-summary (lambda (_plan) '(("Archive" . "melpa [x]")))
+      :async-p t
+      :yield-delay 0.01
+      :concurrency 1)
+    (hitl-plan-register-op 'async-ui 'run
+      :apply (lambda ()
+               (if (eq hitl-plan-current-target 'beta)
+                   (hitl-plan-async "building")
+                 t)))
+    (let* ((plan (hitl-plan-create :domain 'async-ui
+                                   :targets '(alpha beta gamma)
+                                   :ops '(run)))
+           (buf (hitl-plan-review plan nil)))
+      (unwind-protect
+          (with-current-buffer buf
+            (let ((s (buffer-string)))
+              (should (string-match-p "^Async:" s))
+              (should (string-match-p "Archive:" s))
+              (should (string-match-p "melpa \\[x\\]" s)))
+            (hitl-plan-ui-execute)
+            (let ((deadline (+ (float-time) 2)))
+              (while (and (not (eq 'active (hitl-plan-step-status (nth 1 (hitl-plan-steps plan)))))
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.01)))
+            (should (string-match-p "\\[…\\].*\\[active *\\].*beta" (buffer-string)))
+            (should (string-match-p "Duration:" (buffer-string)))
+            (should (string-match-p "Settings:" (buffer-string)))
+            ;; Auto-scroll placed point on the active step (beta, step 2)
+            (let ((step-at-pt (get-text-property (line-beginning-position) 'hitl-plan-step)))
+              (should step-at-pt)
+              (should (= 2 (hitl-plan-step-id step-at-pt))))
+            ;; Live delay/confirm/worker controls update session
+            (hitl-plan-ui-set-delay 0.05)
+            (hitl-plan-ui-toggle-confirm)
+            (hitl-plan-ui-set-concurrency 3)
+            (let ((stats (hitl-plan-async-stats plan)))
+              (should (= 0.05 (plist-get stats :delay)))
+              (should (plist-get stats :confirm))
+              (should (= 3 (plist-get stats :concurrency))))
+            ;; Kill guard declines when user answers nil, cancels and closes when t
+            (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) nil)))
+              (should-not (hitl-plan-ui--kill-query)))
+            (should (hitl-plan-async-running-p plan))
+            (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+              (should (hitl-plan-ui--kill-query)))
+            (should-not (hitl-plan-async-running-p plan)))
+        (when (hitl-plan-async-running-p plan)
+          (hitl-plan-async-cancel plan))))))
+
 (provide 'hitl-plan-ui-test)
 ;;; hitl-plan-ui-test.el ends here

@@ -51,6 +51,11 @@
   "Face for steps with status `missing' (target gone) in review buffers."
   :group 'hitl-plan)
 
+(defface hitl-plan-active-face
+  '((t :inherit highlight :weight bold))
+  "Face for currently executing `active' steps in review buffers."
+  :group 'hitl-plan)
+
 ;;; Untrusted Text
 
 (defface hitl-plan-ui-title-face
@@ -116,6 +121,9 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
 (defvar-local hitl-plan-ui--default-directory nil
   "Fallback working directory for the review buffer.")
 
+(defvar-local hitl-plan-ui--last-active-id nil
+  "Step ID most recently auto-scrolled to in this review buffer.")
+
 (defvar hitl-plan-resume-history nil
   "Minibuffer history for `hitl-plan-resume'.")
 
@@ -132,6 +140,7 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
   "Return the face for step STATUS."
   (pcase status
     ('done 'hitl-plan-done-face)
+    ('active 'hitl-plan-active-face)
     ('failed 'hitl-plan-failed-face)
     ('skipped 'hitl-plan-skipped-face)
     ('missing 'hitl-plan-missing-face)
@@ -139,6 +148,20 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
     ;; Any other domain-chosen terminal status renders like failed.
     ((pred symbolp) 'hitl-plan-failed-face)
     (_ 'hitl-plan-pending-face)))
+
+(defun hitl-plan-ui--format-duration (seconds)
+  "Format SECONDS as a compact human-readable duration string."
+  (let ((secs (max 0.0 (float (or seconds 0.0)))))
+    (cond
+     ((< secs 60.0) (format "%.1fs" secs))
+     ((< secs 3600.0)
+      (let* ((mins (floor (/ secs 60.0)))
+             (rem (- secs (* mins 60.0))))
+        (format "%dm %.0fs" mins rem)))
+     (t
+      (let* ((hrs (floor (/ secs 3600.0)))
+             (mins (floor (/ (- secs (* hrs 3600.0)) 60.0))))
+        (format "%dh %dm" hrs mins))))))
 
 (defun hitl-plan-ui--count (plan status)
   "Return the number of PLAN steps with STATUS."
@@ -187,11 +210,16 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
     (propertize
      (concat (propertize (pcase status
                            ('pending "[x] ")
+                           ('active "[…] ")
                            ('skipped "[ ] ")
                            ('done "[✓] ")
                            (_ "[!] "))
                          'face face)
              (propertize body 'face face)
+             (if-let* ((dur (hitl-plan-step-duration step)))
+                 (propertize (format " (%s)" (hitl-plan-ui--format-duration dur))
+                             'face 'shadow)
+               "")
              (if msg (concat " — " (propertize (hitl-plan-ui-clean-string msg) 'face (if (memq status '(failed missing))
                                                              'hitl-plan-failed-face
                                                            'shadow)))
@@ -207,7 +235,9 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
 
 (defconst hitl-plan-ui--key-groups
   '(("Run" ("c/x" "execute" hitl-plan-ui-execute)
-     ("o" "one step" hitl-plan-ui-execute-one))
+     ("o" "one step" hitl-plan-ui-execute-one)
+     ("p" "pause" hitl-plan-ui-toggle-pause)
+     ("X" "cancel" hitl-plan-ui-cancel))
     ("Recover" ("r" "retry" hitl-plan-ui-retry)
      ("C" "reset" hitl-plan-ui-reset)
      ("R" "rebuild" hitl-plan-ui-regenerate)
@@ -228,10 +258,19 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
 Drives both the keys legend and the `hitl-plan-ui-command' picker; each
 group renders as one short line.")
 
+(defconst hitl-plan-ui--async-key-groups
+  '(("Async" ("+" "slower" hitl-plan-ui-slow-down)
+     ("-" "faster" hitl-plan-ui-speed-up)
+     ("D" "set delay" hitl-plan-ui-set-delay)
+     ("i" "confirm" hitl-plan-ui-toggle-confirm)
+     ("w" "workers" hitl-plan-ui-set-concurrency)))
+  "Additional review-buffer commands shown for asynchronous plans.")
+
 (defun hitl-plan-ui-command ()
   "Pick one of the review-buffer commands with completion and run it."
   (interactive)
-  (let* ((entries (seq-mapcat #'cdr hitl-plan-ui--key-groups))
+  (let* ((entries (append (seq-mapcat #'cdr hitl-plan-ui--key-groups)
+                          (seq-mapcat #'cdr hitl-plan-ui--async-key-groups)))
          (table (seq-map (lambda (e) (cons (nth 1 e) e)) entries))
          (choice (completing-read
                   "Plan command: "
@@ -261,20 +300,27 @@ step finishes, lands on the first actionable step instead of a done one."
          (prev-collected-p (and prev
                                 (plist-get (hitl-plan-step-target prev) :collect)
                                 (eq (hitl-plan-step-status prev) 'done)))
-         (domain (hitl-plan-domain plan))
+         (dom-name (hitl-plan-domain plan))
+         (dom (hitl-plan-get-domain dom-name))
          (ops (hitl-plan-ops plan))
          (multi (> (length ops) 1))
-         restore first-pending)
+         (stats (hitl-plan-async-stats plan))
+         (async-ui (or (hitl-plan-async-plan-p plan)
+                       (hitl-plan-async-running-p plan)
+                       stats))
+         (win (get-buffer-window (current-buffer) t))
+         restore first-pending active-pos active-id)
     (erase-buffer)
-    (insert (propertize (format "HITL plan %s  [%s]%s\n"
+    (insert (propertize (format "HITL plan %s  [%s]%s%s\n"
                                 (hitl-plan-ui-clean-string (hitl-plan-id plan) 80)
                                 (hitl-plan-ui-clean-string (hitl-plan-status plan) 20)
+                                (if (hitl-plan-async-paused-p plan) " (paused)" "")
                                 (if (hitl-plan-origin-mcp-p plan) "  (created over MCP)" ""))
                         'face 'hitl-plan-ui-title-face)
             "\n")
     (when-let* ((d (hitl-plan-description plan)))
       (insert (format "Description: %s\n" (hitl-plan-ui-clean-string d))))
-    (insert (format "Domain:      %s\n" (hitl-plan-ui-clean-string domain 80)))
+    (insert (format "Domain:      %s\n" (hitl-plan-ui-clean-string dom-name 80)))
     (insert (format "Created:     %s\n" (hitl-plan-ui-clean-string (or (hitl-plan-created plan) "-") 40)))
     (insert (format "Updated:     %s\n" (hitl-plan-ui-clean-string (or (hitl-plan-updated plan) "-") 40)))
     (insert (format "Log-notes:   %s\n" (hitl-plan-ui-clean-string (hitl-plan-log-notes plan) 20)))
@@ -285,9 +331,9 @@ step finishes, lands on the first actionable step instead of a done one."
                 (string-join
                  (seq-map-indexed
                   (lambda (op i)
-                    (let ((spec (hitl-plan-get-op domain (hitl-plan-op-name op))))
+                    (let ((spec (hitl-plan-get-op dom-name (hitl-plan-op-name op))))
                       (format "%d. %s%s" (1+ i)
-                              (hitl-plan-ui-clean-string (hitl-plan-describe-op domain op))
+                              (hitl-plan-ui-clean-string (hitl-plan-describe-op dom-name op))
                               (if (and spec (hitl-plan-op-spec-order-last spec))
                                   " (order-last)" ""))))
                   ops)
@@ -305,8 +351,31 @@ step finishes, lands on the first actionable step instead of a done one."
                      (mapconcat (lambda (c) (format ", %d %s" (cdr c)
                                                     (hitl-plan-ui-clean-string (car c) 40)))
                                 (hitl-plan-other-counts plan) ""))))
+    (when stats
+      (insert (format "Duration:    %s wall (%s active, %s waiting)\n"
+                      (hitl-plan-ui--format-duration (plist-get stats :wall-time))
+                      (hitl-plan-ui--format-duration (plist-get stats :active-time))
+                      (hitl-plan-ui--format-duration (plist-get stats :wait-time))))
+      (insert (format "Settings:    delay: %ss | confirm: %s | workers: %d%s\n"
+                      (or (plist-get stats :delay) 0.005)
+                      (if (plist-get stats :confirm) "on" "off")
+                      (or (plist-get stats :concurrency) 1)
+                      (let ((ac (or (plist-get stats :active-count) 0)))
+                        (if (> ac 0) (format " (%d active)" ac) "")))))
+    (when-let* ((fmt-sum (and dom (hitl-plan-domain-format-summary dom)))
+                (extra (ignore-errors (funcall fmt-sum plan))))
+      (dolist (item (if (listp extra) extra (list extra)))
+        (cond
+         ((and (consp item) (not (listp (cdr item))))
+          (insert (format "%-13s%s\n"
+                          (concat (hitl-plan-ui-clean-string (car item) 11) ":")
+                          (hitl-plan-ui-clean-string (cdr item)))))
+         ((stringp item)
+          (insert (hitl-plan-ui-clean-string item) "\n")))))
     (insert "\n")
-    (let* ((groups hitl-plan-ui--key-groups)
+    (let* ((groups (if async-ui
+                       (append hitl-plan-ui--key-groups hitl-plan-ui--async-key-groups)
+                     hitl-plan-ui--key-groups))
            (columns (number-sequence 0 (1- (apply #'max (seq-map (lambda (g) (length (cdr g))) groups)))))
            (widest (lambda (extract)
                      (seq-map (lambda (i)
@@ -342,13 +411,28 @@ step finishes, lands on the first actionable step instead of a done one."
       (dolist (step (hitl-plan-steps plan))
         (let ((start (point)))
           (insert (hitl-plan-ui--format-step plan step multi))
+          (when (and (null active-pos)
+                     (eq (hitl-plan-step-status step) 'active))
+            (setq active-pos start
+                  active-id (hitl-plan-step-id step)))
           (when (and (null first-pending)
                      (memq (hitl-plan-step-status step) '(pending skipped ready)))
             (setq first-pending start))
           (when (and prev-id (not prev-collected-p)
                      (eql prev-id (hitl-plan-step-id step)))
             (setq restore start))))
-      (goto-char (or restore first-pending first-step))
+      (if (and active-pos (not (equal active-id hitl-plan-ui--last-active-id)))
+          (progn
+            (goto-char active-pos)
+            (when (and win (window-live-p win))
+              (set-window-point
+               win
+               (save-excursion
+                 (goto-char active-pos)
+                 (forward-line (- (round (* 0.6 (window-body-height win)))))
+                 (point)))))
+        (goto-char (or restore first-pending first-step)))
+      (setq hitl-plan-ui--last-active-id active-id)
       (hitl-plan-ui--update-directory))))
 
 ;;; Entry Points
@@ -484,22 +568,39 @@ not asked."
 A plan created over MCP first needs an explicit `yes-or-no-p' approval."
   (interactive)
   (let ((plan (hitl-plan-ui--plan)))
-    (hitl-plan-ui--confirm-mcp-plan plan)
-    (when (eq (hitl-plan-log-notes plan) 'each)
-      (hitl-plan-ui--prompt-step-notes plan))
-    (unwind-protect (hitl-plan-execute plan)
+    (cond
+     ((hitl-plan-async-running-p plan)
+      (if (hitl-plan-async-paused-p plan)
+          (progn
+            (hitl-plan-async-resume plan)
+            (message "Resumed plan %s" (hitl-plan-ui-clean-string (hitl-plan-id plan) 60)))
+        (message "Plan %s is already running" (hitl-plan-ui-clean-string (hitl-plan-id plan) 60))))
+     ((hitl-plan-async-plan-p plan)
+      (hitl-plan-ui--confirm-mcp-plan plan)
+      (when (eq (hitl-plan-log-notes plan) 'each)
+        (hitl-plan-ui--prompt-step-notes plan))
+      (hitl-plan-execute-async plan)
       (when (buffer-live-p (current-buffer))
         (hitl-plan-ui--render plan))
-      (hitl-plan-ui--update-indicator))
-    (let ((skipped (hitl-plan-ui--count plan 'skipped)))
-      (message "Plan %s [%s]: %d done, %d failed%s"
-               (hitl-plan-ui-clean-string (hitl-plan-id plan) 60)
-               (hitl-plan-status plan)
-               (hitl-plan-ui--count plan 'done)
-               (hitl-plan-ui--count plan 'failed)
-               (if (> skipped 0)
-                   (format ", %d skipped" skipped)
-                 "")))))
+      (hitl-plan-ui--update-indicator)
+      (message "Started plan %s asynchronously" (hitl-plan-ui-clean-string (hitl-plan-id plan) 60)))
+     (t
+      (hitl-plan-ui--confirm-mcp-plan plan)
+      (when (eq (hitl-plan-log-notes plan) 'each)
+        (hitl-plan-ui--prompt-step-notes plan))
+      (unwind-protect (hitl-plan-execute plan)
+        (when (buffer-live-p (current-buffer))
+          (hitl-plan-ui--render plan))
+        (hitl-plan-ui--update-indicator))
+      (let ((skipped (hitl-plan-ui--count plan 'skipped)))
+        (message "Plan %s [%s]: %d done, %d failed%s"
+                 (hitl-plan-ui-clean-string (hitl-plan-id plan) 60)
+                 (hitl-plan-status plan)
+                 (hitl-plan-ui--count plan 'done)
+                 (hitl-plan-ui--count plan 'failed)
+                 (if (> skipped 0)
+                     (format ", %d skipped" skipped)
+                   "")))))))
 
 (defun hitl-plan-ui-execute-one ()
   "Execute exactly one pending step of the current plan, then stay paused.
@@ -515,6 +616,79 @@ prompted for (set them beforehand with \\[hitl-plan-ui-edit-note])."
     (message "Plan %s [%s]: %d done, %d pending"
              (hitl-plan-ui-clean-string (hitl-plan-id plan) 60) (hitl-plan-status plan)
              (hitl-plan-ui--count plan 'done) (hitl-plan-ui--count plan 'pending))))
+
+(defun hitl-plan-ui-toggle-pause ()
+  "Pause or resume an active asynchronous plan execution."
+  (interactive)
+  (let ((plan (hitl-plan-ui--plan)))
+    (unless (hitl-plan-async-running-p plan)
+      (user-error "Plan %s has no active async execution" (hitl-plan-id plan)))
+    (if (hitl-plan-async-paused-p plan)
+        (progn
+          (hitl-plan-async-resume plan)
+          (message "Resumed plan %s" (hitl-plan-ui-clean-string (hitl-plan-id plan) 60)))
+      (hitl-plan-async-pause plan)
+      (message "Paused plan %s" (hitl-plan-ui-clean-string (hitl-plan-id plan) 60)))))
+
+(defun hitl-plan-ui-cancel ()
+  "Cancel active asynchronous execution for the current plan."
+  (interactive)
+  (let ((plan (hitl-plan-ui--plan)))
+    (unless (hitl-plan-async-running-p plan)
+      (user-error "Plan %s has no active async execution" (hitl-plan-id plan)))
+    (when (yes-or-no-p (format "Cancel active execution of plan %s? " (hitl-plan-id plan)))
+      (hitl-plan-async-cancel plan)
+      (hitl-plan-ui--update-indicator)
+      (message "Cancelled plan %s" (hitl-plan-ui-clean-string (hitl-plan-id plan) 60)))))
+
+(defun hitl-plan-ui-set-delay (delay)
+  "Set inter-step yield DELAY in seconds for the current plan."
+  (interactive
+   (let* ((plan (hitl-plan-ui--plan))
+          (stats (hitl-plan-async-stats plan))
+          (cur (or (plist-get stats :delay) 0.005)))
+     (list (read-number "Yield delay between steps (seconds): " cur))))
+  (let* ((plan (hitl-plan-ui--plan))
+         (new-delay (hitl-plan-async-set-yield-delay plan delay)))
+    (message "Plan %s yield delay set to %.3fs"
+             (hitl-plan-ui-clean-string (hitl-plan-id plan) 60) new-delay)))
+
+(defun hitl-plan-ui-slow-down (&optional factor)
+  "Increase inter-step yield delay for the current plan by FACTOR (default 2.0)."
+  (interactive)
+  (let* ((plan (hitl-plan-ui--plan))
+         (cur (or (plist-get (hitl-plan-async-stats plan) :delay) 0.005))
+         (mult (if (numberp factor) (max 1.1 (float factor)) 2.0)))
+    (hitl-plan-ui-set-delay (max 0.1 (* cur mult)))))
+
+(defun hitl-plan-ui-speed-up (&optional factor)
+  "Decrease inter-step yield delay for the current plan by FACTOR (default 2.0)."
+  (interactive)
+  (let* ((plan (hitl-plan-ui--plan))
+         (cur (or (plist-get (hitl-plan-async-stats plan) :delay) 0.005))
+         (div (if (numberp factor) (max 1.1 (float factor)) 2.0)))
+    (hitl-plan-ui-set-delay (max 0.005 (/ (float cur) div)))))
+
+(defun hitl-plan-ui-toggle-confirm ()
+  "Toggle per-step intermediate confirmation for the current plan."
+  (interactive)
+  (let* ((plan (hitl-plan-ui--plan))
+         (cur (plist-get (hitl-plan-async-stats plan) :confirm))
+         (new-val (hitl-plan-async-set-confirm plan (not cur))))
+    (message "Plan %s intermediate confirmation %s"
+             (hitl-plan-ui-clean-string (hitl-plan-id plan) 60)
+             (if new-val "enabled" "disabled"))))
+
+(defun hitl-plan-ui-set-concurrency (workers)
+  "Set max concurrent async WORKERS for the current plan."
+  (interactive
+   (let* ((plan (hitl-plan-ui--plan))
+          (cur (or (plist-get (hitl-plan-async-stats plan) :concurrency) 1)))
+     (list (read-number "Concurrent workers (1+): " cur))))
+  (let* ((plan (hitl-plan-ui--plan))
+         (new-conc (hitl-plan-async-set-concurrency plan workers)))
+    (message "Plan %s worker concurrency set to %d"
+             (hitl-plan-ui-clean-string (hitl-plan-id plan) 60) new-conc)))
 
 (defun hitl-plan-ui--reopen-if-pending (plan)
   "Reopen a complete PLAN when it has pending steps."
@@ -766,11 +940,23 @@ For callers (such as the MCP tools) that change PLAN outside the buffer."
   (interactive)
   (let ((plan (hitl-plan-ui--plan)))
     (when (yes-or-no-p (format "Discard plan %s? " (hitl-plan-id plan)))
+      (when (hitl-plan-async-running-p plan)
+        (hitl-plan-async-cancel plan "discarded"))
       (hitl-plan-discard plan)
       (hitl-plan-ui--update-indicator)
       (if (get-buffer-window (current-buffer))
           (quit-window t)
         (kill-buffer (current-buffer))))))
+
+(defun hitl-plan-ui--kill-query ()
+  "Confirm before killing a buffer whose plan has active async execution."
+  (if (and hitl-plan-ui--plan
+           (hitl-plan-async-running-p hitl-plan-ui--plan))
+      (when (yes-or-no-p (format "Plan %s has active async work; cancel and close? "
+                                 (hitl-plan-id hitl-plan-ui--plan)))
+        (hitl-plan-async-cancel hitl-plan-ui--plan "buffer killed")
+        t)
+    t))
 
 (defvar-keymap hitl-plan-mode-map
   :doc "Keymap for `hitl-plan-mode'."
@@ -779,6 +965,16 @@ For callers (such as the MCP tools) that change PLAN outside the buffer."
   "c"       #'hitl-plan-ui-execute
   "x"       #'hitl-plan-ui-execute
   "o"       #'hitl-plan-ui-execute-one
+  "p"       #'hitl-plan-ui-toggle-pause
+  "SPC"     #'hitl-plan-ui-toggle-pause
+  "X"       #'hitl-plan-ui-cancel
+  "C-c C-k" #'hitl-plan-ui-cancel
+  "+"       #'hitl-plan-ui-slow-down
+  "="       #'hitl-plan-ui-slow-down
+  "-"       #'hitl-plan-ui-speed-up
+  "D"       #'hitl-plan-ui-set-delay
+  "i"       #'hitl-plan-ui-toggle-confirm
+  "w"       #'hitl-plan-ui-set-concurrency
   "m"       #'hitl-plan-ui-toggle-skip
   "u"       #'hitl-plan-ui-toggle-skip
   "S"       #'hitl-plan-ui-skip-all
@@ -803,7 +999,8 @@ For callers (such as the MCP tools) that change PLAN outside the buffer."
   :group 'hitl-plan
   (setq truncate-lines t)
   (setq hitl-plan-ui--default-directory default-directory)
-  (add-hook 'post-command-hook #'hitl-plan-ui--update-directory nil t))
+  (add-hook 'post-command-hook #'hitl-plan-ui--update-directory nil t)
+  (add-hook 'kill-buffer-query-functions #'hitl-plan-ui--kill-query nil t))
 
 (provide 'hitl-plan-ui)
 ;;; hitl-plan-ui.el ends here
