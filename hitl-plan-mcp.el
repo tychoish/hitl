@@ -484,7 +484,8 @@ ARGS are as for `hitl-plan-mcp-status' plus `:exclude', step IDs to skip
 \(message \"excluded over MCP\") before executing.  Without
 `hitl-plan-agent-may-apply' the review buffer is opened and the result
 reports `awaiting_user_confirmation'.  A live review buffer is re-rendered
-after execution."
+after execution.  A plan whose domain is asynchronous starts running in the
+background and the result reports its current status."
   (hitl-plan-mcp--guard
     (let ((plan (hitl-plan-mcp--plan args)))
       (hitl-plan-check-unattended plan)
@@ -499,7 +500,9 @@ after execution."
        (t
         (unwind-protect
             (progn (hitl-plan-mcp--exclude plan (plist-get args :exclude))
-                   (hitl-plan-execute plan))
+                   (if (hitl-plan-async-plan-p plan)
+                       (hitl-plan-execute-async plan)
+                     (hitl-plan-execute plan)))
           (hitl-plan-ui-refresh-plan plan))
         (hitl-plan-summary plan))))))
 
