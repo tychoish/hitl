@@ -80,7 +80,7 @@ By default the plan buffer never moves point or scrolls on refresh."
   (setq hitl-plan-ui-follow (not hitl-plan-ui-follow))
   (message "hitl plan follow mode %s" (if hitl-plan-ui-follow "on" "off")))
 
-(defcustom hitl-plan-ui-key-column-gap 4
+(defcustom hitl-plan-ui-key-column-gap 3
   "Number of spaces between columns of the review buffer's key block."
   :type 'natnum
   :group 'hitl-plan)
@@ -296,27 +296,27 @@ MULTI-OP adds an op column.  Optional WIDTHS is a plist from
   '(("Run" ("c/x" "execute" hitl-plan-ui-execute)
      ("o" "one step" hitl-plan-ui-execute-one)
      ("p" "pause" hitl-plan-ui-toggle-pause)
-     ("X" "cancel" hitl-plan-ui-cancel))
+     ("b x" "cancel" hitl-plan-ui-cancel))
     ("Recover" ("r" "retry" hitl-plan-ui-retry)
-     ("C" "reset" hitl-plan-ui-reset)
-     ("R" "rebuild" hitl-plan-ui-regenerate)
+     ("b c" "reset" hitl-plan-ui-reset)
+     ("b r" "rebuild" hitl-plan-ui-regenerate)
      ("f" "fix" hitl-plan-ui-recover-step))
     ("Select" ("m/u" "toggle" hitl-plan-ui-toggle-skip)
-     ("S" "skip all" hitl-plan-ui-skip-all)
-     ("A" "select all" hitl-plan-ui-select-all)
+     ("b s" "skip all" hitl-plan-ui-skip-all)
+     ("b a" "select all" hitl-plan-ui-select-all)
      ("e" "edit" hitl-plan-ui-edit-step))
     ("Plan" ("a" "add op" hitl-plan-ui-add-op)
      ("n" "note" hitl-plan-ui-edit-note)
-     ("L" "log-notes" hitl-plan-ui-cycle-log-notes)
+     ("b l" "log-notes" hitl-plan-ui-cycle-log-notes)
      ("k" "discard" hitl-plan-ui-discard))
     ("Decide" ("d" "choose" hitl-plan-ui-decision)
      ("TAB" "fold" hitl-plan-ui-toggle-decision)
-     ("B" "policy" hitl-plan-ui-set-decision-policies))
+     ("b p" "policy" hitl-plan-ui-set-decision-policies))
     ("Other" ("RET" "visit" hitl-plan-ui-visit-target)
      ("g" "refresh" hitl-plan-ui-refresh)
-     ("t" "follow" hitl-plan-ui-toggle-follow)
      ("q" "quit" quit-window)
-     ("," "commands" hitl-plan-ui-command)))
+     ("," "commands" hitl-plan-ui-command))
+    ("View" ("t" "follow" hitl-plan-ui-toggle-follow)))
   "Review-buffer commands as (GROUP (KEYS LABEL COMMAND)...).
 Drives both the keys legend and the `hitl-plan-ui-command' picker; each
 group renders as one short line.")
@@ -324,7 +324,7 @@ group renders as one short line.")
 (defconst hitl-plan-ui--async-key-groups
   '(("Async" ("+" "slower" hitl-plan-ui-slow-down)
      ("-" "faster" hitl-plan-ui-speed-up)
-     ("D" "set delay" hitl-plan-ui-set-delay)
+     ("b d" "set delay" hitl-plan-ui-set-delay)
      ("i" "confirm" hitl-plan-ui-toggle-confirm)
      ("w" "workers" hitl-plan-ui-set-concurrency)))
   "Additional review-buffer commands shown for asynchronous plans.")
@@ -396,20 +396,6 @@ step finishes, lands on the first actionable step instead of a done one."
     (insert (format "Log-notes:   %s\n" (hitl-plan-ui-clean-string (hitl-plan-log-notes plan) 20)))
     (when-let* ((n (hitl-plan-note plan)))
       (insert (format "Plan note:   %s\n" (hitl-plan-ui-clean-string n))))
-    (insert "Operations:  "
-            (if ops
-                (string-join
-                 (seq-map-indexed
-                  (lambda (op i)
-                    (let ((spec (hitl-plan-get-op dom-name (hitl-plan-op-name op))))
-                      (format "%d. %s%s" (1+ i)
-                              (hitl-plan-ui-clean-string (hitl-plan-describe-op dom-name op))
-                              (if (and spec (hitl-plan-op-spec-order-last spec))
-                                  " (order-last)" ""))))
-                  ops)
-                 "\n             ")
-              "none")
-            "\n")
     (insert (format "Progress:    %d/%d done, %d pending, %d failed, %d skipped%s\n"
                     (hitl-plan-ui--count plan 'done) (length (hitl-plan-steps plan))
                     (hitl-plan-ui--count plan 'pending)
@@ -442,6 +428,31 @@ step finishes, lands on the first actionable step instead of a done one."
                           (hitl-plan-ui-clean-string (cdr item)))))
          ((stringp item)
           (insert (hitl-plan-ui-clean-string item) "\n")))))
+    (when (and ops
+               (or (not multi)
+                   (seq-some
+                (lambda (op)
+                  (let ((spec (hitl-plan-get-op dom-name (hitl-plan-op-name op))))
+                    (or (hitl-plan-op-args op)
+                        (> (string-width (hitl-plan-ui-clean-string
+                                          (hitl-plan-describe-op dom-name op))) 24)
+                        (and spec (hitl-plan-op-spec-order-last spec))
+                        (not (seq-some (lambda (step)
+                                         (equal op (hitl-plan-step-op step)))
+                                       (hitl-plan-steps plan))))))
+                    ops)))
+      (insert "\nOperations:  "
+              (string-join
+               (seq-map-indexed
+                (lambda (op i)
+                  (let ((spec (hitl-plan-get-op dom-name (hitl-plan-op-name op))))
+                    (format "%d. %s%s" (1+ i)
+                            (hitl-plan-ui-clean-string (hitl-plan-describe-op dom-name op))
+                            (if (and spec (hitl-plan-op-spec-order-last spec))
+                                " (order-last)" ""))))
+                ops)
+               "\n             ")
+              "\n"))
     (insert "\n")
     (let* ((groups (if async-ui
                        (append hitl-plan-ui--key-groups hitl-plan-ui--async-key-groups)
@@ -1218,32 +1229,32 @@ For callers (such as the MCP tools) that change PLAN outside the buffer."
   "o"       #'hitl-plan-ui-execute-one
   "p"       #'hitl-plan-ui-toggle-pause
   "SPC"     #'hitl-plan-ui-toggle-pause
-  "X"       #'hitl-plan-ui-cancel
+  "b x"     #'hitl-plan-ui-cancel
   "C-c C-k" #'hitl-plan-ui-cancel
   "+"       #'hitl-plan-ui-slow-down
   "="       #'hitl-plan-ui-slow-down
   "-"       #'hitl-plan-ui-speed-up
-  "D"       #'hitl-plan-ui-set-delay
+  "b d"     #'hitl-plan-ui-set-delay
   "i"       #'hitl-plan-ui-toggle-confirm
   "w"       #'hitl-plan-ui-set-concurrency
   "m"       #'hitl-plan-ui-toggle-skip
   "u"       #'hitl-plan-ui-toggle-skip
-  "S"       #'hitl-plan-ui-skip-all
-  "A"       #'hitl-plan-ui-select-all
+  "b s"     #'hitl-plan-ui-skip-all
+  "b a"     #'hitl-plan-ui-select-all
   "e"       #'hitl-plan-ui-edit-step
   "a"       #'hitl-plan-ui-add-op
   "n"       #'hitl-plan-ui-edit-note
-  "L"       #'hitl-plan-ui-cycle-log-notes
+  "b l"     #'hitl-plan-ui-cycle-log-notes
   "RET"     #'hitl-plan-ui-visit-target
   "g"       #'hitl-plan-ui-refresh
   "t"       #'hitl-plan-ui-toggle-follow
   "r"       #'hitl-plan-ui-retry
-  "C"       #'hitl-plan-ui-reset
-  "R"       #'hitl-plan-ui-regenerate
+  "b c"     #'hitl-plan-ui-reset
+  "b r"     #'hitl-plan-ui-regenerate
   "f"       #'hitl-plan-ui-recover-step
   "d"       #'hitl-plan-ui-decision
   "TAB"     #'hitl-plan-ui-toggle-decision
-  "B"       #'hitl-plan-ui-set-decision-policies
+  "b p"     #'hitl-plan-ui-set-decision-policies
   "k"       #'hitl-plan-ui-discard
   ","       #'hitl-plan-ui-command
   "q"       #'quit-window)

@@ -451,20 +451,22 @@ each step's status and target.
 | =C-c C-c=, =c=, =x=   | Execute all pending steps                                |
 | =o=                   | Execute exactly one pending step, then stay paused       |
 | =,=                   | Pick any review-buffer command with completion           |
-| =S=, =A=              | Skip all / select all pending steps                      |
+| =b s=, =b a=          | Skip all / select all pending steps                      |
 | =m=, =u=              | Toggle the step at point between =pending= and =skipped= |
 | =a=                   | Add an operation to the plan                             |
 | =n=                   | Edit the step note (or the plan note on header lines)    |
-| =L=                   | Cycle log-notes mode (=ignore=, =one=, =each=)           |
+| =b l=                 | Cycle log-notes mode (=ignore=, =one=, =each=)           |
 | =RET=                 | Visit the target in another window                       |
 | =g=                   | Refresh                                                  |
 | =r=                   | Reset failed steps for retry                             |
-| =C=                   | Reset all steps, after confirming repeated side effects  |
-| =R=                   | Regenerate targets and reset progress, after confirmation |
+| =b c=                 | Reset all steps, after confirming repeated side effects  |
+| =b r=                 | Regenerate targets and reset progress, after confirmation |
 | =f=                   | Dispatch the domain's recovery action for a failed step |
 | =d=                   | Choose a decision option or policy                      |
 | =TAB=                 | Fold or expand decision details                         |
-| =B=                   | Set a policy on all unfinished decisions                |
+| =b p=                 | Set a policy on all unfinished decisions                |
+| =b x=                 | Cancel asynchronous execution                          |
+| =b d=                 | Set asynchronous execution delay                       |
 | =k=                   | Discard the plan (after confirmation)                    |
 | =q=                   | Bury the buffer (the plan stays saved)                   |
 
