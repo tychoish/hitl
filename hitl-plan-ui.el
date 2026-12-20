@@ -311,7 +311,8 @@ MULTI-OP adds an op column.  Optional WIDTHS is a plist from
      ("k" "discard" hitl-plan-ui-discard))
     ("Decide" ("d" "choose" hitl-plan-ui-decision)
      ("TAB" "fold" hitl-plan-ui-toggle-decision)
-     ("b p" "policy" hitl-plan-ui-set-decision-policies))
+     ("b p" "policy" hitl-plan-ui-set-decision-policies)
+     ("i" "confirm" hitl-plan-ui-toggle-confirm))
     ("Other" ("RET" "visit" hitl-plan-ui-visit-target)
      ("g" "refresh" hitl-plan-ui-refresh)
      ("q" "quit" quit-window)
@@ -325,7 +326,6 @@ group renders as one short line.")
   '(("Async" ("+" "slower" hitl-plan-ui-slow-down)
      ("-" "faster" hitl-plan-ui-speed-up)
      ("b d" "set delay" hitl-plan-ui-set-delay)
-     ("i" "confirm" hitl-plan-ui-toggle-confirm)
      ("w" "workers" hitl-plan-ui-set-concurrency)))
   "Additional review-buffer commands shown for asynchronous plans.")
 
@@ -344,7 +344,8 @@ group renders as one short line.")
                           (annotation-function
                            . ,(lambda (cand)
                                 (when-let* ((e (map-elt table cand)))
-                                  (format "  [%s]  %s" (nth 0 e)
+                                  (format "  [%s]  %s"
+                                          (replace-regexp-in-string " " "" (nth 0 e))
                                           (or (car (split-string
                                                     (or (documentation (nth 2 e)) "")
                                                     "\n"))
@@ -376,9 +377,29 @@ step finishes, lands on the first actionable step instead of a done one."
          (prev-line (line-number-at-pos))
          (prev-col (current-column))
          (wins (seq-map (lambda (w)
-                          (list w (line-number-at-pos (window-start w))
-                                (line-number-at-pos (window-point w))))
+                          (let* ((wstart (window-start w))
+                                 (wstart-step (get-text-property
+                                               (save-excursion
+                                                 (goto-char wstart)
+                                                 (line-beginning-position))
+                                               'hitl-plan-step))
+                                 (wpt (window-point w))
+                                 (wpt-step (get-text-property
+                                            (save-excursion
+                                              (goto-char wpt)
+                                              (line-beginning-position))
+                                            'hitl-plan-step))
+                                 (wpt-col (save-excursion
+                                            (goto-char wpt)
+                                            (current-column))))
+                            (list w
+                                  (and wstart-step (hitl-plan-step-id wstart-step))
+                                  (line-number-at-pos wstart)
+                                  (and wpt-step (hitl-plan-step-id wpt-step))
+                                  (line-number-at-pos wpt)
+                                  wpt-col)))
                         (get-buffer-window-list (current-buffer) nil t)))
+         (step-starts (make-hash-table :test #'eql))
          restore first-pending active-pos active-id)
     (erase-buffer)
     (insert (propertize (format "HITL plan %s  [%s]%s%s\n"
@@ -422,6 +443,10 @@ step finishes, lands on the first actionable step instead of a done one."
                 (extra (ignore-errors (funcall fmt-sum plan))))
       (dolist (item (if (listp extra) extra (list extra)))
         (cond
+         ((and (consp item) (listp (cdr item)) (cdr item))
+          (insert (hitl-plan-ui-clean-string (car item) 40) ":\n")
+          (dolist (line (cdr item))
+            (insert "      " (hitl-plan-ui-clean-string line) "\n")))
          ((and (consp item) (not (listp (cdr item))))
           (insert (format "%-13s%s\n"
                           (concat (hitl-plan-ui-clean-string (car item) 11) ":")
@@ -441,7 +466,7 @@ step finishes, lands on the first actionable step instead of a done one."
                                          (equal op (hitl-plan-step-op step)))
                                        (hitl-plan-steps plan))))))
                     ops)))
-      (insert "\nOperations:  "
+      (insert "\nOperations:\n      "
               (string-join
                (seq-map-indexed
                 (lambda (op i)
@@ -451,12 +476,14 @@ step finishes, lands on the first actionable step instead of a done one."
                             (if (and spec (hitl-plan-op-spec-order-last spec))
                                 " (order-last)" ""))))
                 ops)
-               "\n             ")
+               "\n      ")
               "\n"))
     (insert "\n")
     (let* ((groups (if async-ui
                        (append hitl-plan-ui--key-groups hitl-plan-ui--async-key-groups)
                      hitl-plan-ui--key-groups))
+           (display-key (lambda (e) (replace-regexp-in-string " " "" (nth 0 e))))
+           (heading-w (+ 2 (apply #'max 6 (seq-map (lambda (g) (length (car g))) groups))))
            (columns (number-sequence 0 (1- (apply #'max (seq-map (lambda (g) (length (cdr g))) groups)))))
            (widest (lambda (extract)
                      (seq-map (lambda (i)
@@ -465,21 +492,23 @@ step finishes, lands on the first actionable step instead of a done one."
                                                              (length (funcall extract e))))
                                                          groups)))
                               columns)))
-           (key-widths (funcall widest (lambda (e) (format "[%s]" (nth 0 e)))))
+           (key-widths (funcall widest (lambda (e) (format "[%s]" (funcall display-key e)))))
            (label-widths (funcall widest (lambda (e) (nth 1 e))))
            (gap (make-string hitl-plan-ui-key-column-gap ?\s)))
       (seq-do (lambda (group)
-                (insert (propertize (format "%-8s" (concat (car group) ":")) 'face 'bold))
+                (insert (propertize (string-pad (concat (car group) ":") heading-w) 'face 'bold))
                 (seq-do-indexed
                  (lambda (entry i)
-                   (insert (propertize (string-pad (format "[%s]" (nth 0 entry)) (nth i key-widths))
-                                       'face 'help-key-binding)
-                           "  "
-                           (propertize (if (= i (1- (length (cdr group))))
-                                           (nth 1 entry)
-                                         (string-pad (nth 1 entry) (nth i label-widths)))
-                                       'face 'bold)
-                           (if (= i (1- (length (cdr group)))) "" gap)))
+                   (let* ((kstr (format "[%s]" (funcall display-key entry)))
+                          (kpad (make-string (max 0 (- (nth i key-widths) (length kstr))) ?\s))
+                          (lstr (if (= i (1- (length (cdr group))))
+                                    (nth 1 entry)
+                                  (string-pad (nth 1 entry) (nth i label-widths)))))
+                     (insert (propertize kstr 'face '(bold help-key-binding))
+                             kpad
+                             "  "
+                             lstr
+                             (if (= i (1- (length (cdr group)))) "" gap))))
                  (cdr group))
                 (insert "\n"))
               groups))
@@ -492,6 +521,7 @@ step finishes, lands on the first actionable step instead of a done one."
           (widths (hitl-plan-ui--step-widths plan multi)))
       (dolist (step (hitl-plan-steps plan))
         (let ((start (point)))
+          (setf (map-elt step-starts (hitl-plan-step-id step)) start)
           (insert (hitl-plan-ui--format-step plan step multi widths))
           (when (memq (hitl-plan-step-id step) hitl-plan-ui--open-decisions)
             (let* ((target (hitl-plan-step-target step))
@@ -537,19 +567,26 @@ step finishes, lands on the first actionable step instead of a done one."
       ;; Without follow mode, keep every window where it was.
       (unless (or fresh hitl-plan-ui-follow)
         (seq-do (lambda (entry)
-                  (when (window-live-p (car entry))
-                    (save-excursion
-                      (goto-char (point-min))
-                      (forward-line (1- (nth 1 entry)))
-                      (set-window-start (car entry) (point)))
-                    (unless (eq (car entry) (selected-window))
-                      (save-excursion
-                        (goto-char (point-min))
-                        (forward-line (1- (nth 2 entry)))
-                        (set-window-point (car entry) (point))))))
-                wins)
-        (when (and win (eq win (selected-window)))
-          (set-window-point win (point))))
+                  (pcase-let ((`(,w ,start-id ,start-line ,pt-id ,pt-line ,pt-col) entry))
+                    (when (window-live-p w)
+                      (let ((start-pos (and start-id (map-elt step-starts start-id))))
+                        (if start-pos
+                            (set-window-start w start-pos t)
+                          (save-excursion
+                            (goto-char (point-min))
+                            (forward-line (1- start-line))
+                            (set-window-start w (point) t))))
+                      (if (eq w (selected-window))
+                          (set-window-point w (point))
+                        (let ((pt-pos (and pt-id (map-elt step-starts pt-id))))
+                          (save-excursion
+                            (if pt-pos
+                                (goto-char pt-pos)
+                              (goto-char (point-min))
+                              (forward-line (1- pt-line)))
+                            (move-to-column pt-col)
+                            (set-window-point w (point))))))))
+                wins))
       (setq hitl-plan-ui--last-active-id active-id)
       (hitl-plan-ui--update-directory))))
 

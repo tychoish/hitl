@@ -838,12 +838,13 @@
           (should (eq 'pending (hitl-plan-step-status step))))))))
 
 (ert-deftest hitl-plan-ui-test/async-live-progress-auto-scroll-and-kill-guard ()
-  "Async plans render telemetry, auto-scroll to active step, and guard buffer kill."
+  "Async plans render telemetry, honor follow mode, and guard buffer kill."
   (hitl-plan-ui-test--with-env
     (hitl-plan-register-domain 'async-ui
       :resolve-target #'identity
       :format-target (lambda (tgt) (cons "pkg" (format "%s" tgt)))
-      :format-summary (lambda (_plan) '(("Archive" . "melpa [x]")))
+      :format-summary (lambda (_plan) '(("Archive" . "melpa [x]")
+                                       ("Sprites" "sprite-a: 1.0s" "sprite-b: 2.0s")))
       :async-p t
       :yield-delay 0.01
       :concurrency 1)
@@ -852,7 +853,8 @@
                (if (eq hitl-plan-current-target 'beta)
                    (hitl-plan-async "building")
                  t)))
-    (let* ((plan (hitl-plan-create :domain 'async-ui
+    (let* ((hitl-plan-ui-follow t)
+           (plan (hitl-plan-create :domain 'async-ui
                                    :targets '(alpha beta gamma)
                                    :ops '(run)))
            (buf (hitl-plan-review plan nil)))
@@ -861,7 +863,8 @@
             (let ((s (buffer-string)))
               (should (string-match-p "^Async:" s))
               (should (string-match-p "Archive:" s))
-              (should (string-match-p "melpa \\[x\\]" s)))
+              (should (string-match-p "melpa \\[x\\]" s))
+              (should (string-match-p "^Sprites:\n      sprite-a: 1\\.0s\n      sprite-b: 2\\.0s" s)))
             (hitl-plan-ui-execute)
             (let ((deadline (+ (float-time) 2)))
               (while (and (not (eq 'active (hitl-plan-step-status (nth 1 (hitl-plan-steps plan)))))
@@ -870,7 +873,7 @@
             (should (string-match-p "\\[…\\].*\\[active *\\].*beta" (buffer-string)))
             (should (string-match-p "Duration:" (buffer-string)))
             (should (string-match-p "Settings:" (buffer-string)))
-            ;; Auto-scroll placed point on the active step (beta, step 2)
+            ;; Follow mode placed point on the active step (beta, step 2)
             (let ((step-at-pt (get-text-property (line-beginning-position) 'hitl-plan-step)))
               (should step-at-pt)
               (should (= 2 (hitl-plan-step-id step-at-pt))))
@@ -891,6 +894,35 @@
             (should-not (hitl-plan-async-running-p plan)))
         (when (hitl-plan-async-running-p plan)
           (hitl-plan-async-cancel plan))))))
+
+(ert-deftest hitl-plan-ui-test/preserves-point-and-scroll-when-not-following ()
+  "With `hitl-plan-ui-follow' nil, refresh keeps point on the user's chosen step."
+  (hitl-plan-ui-test--with-env
+    (let ((extra-lines nil))
+      (hitl-plan-register-domain 'stay-ui
+        :resolve-target #'identity
+        :format-target (lambda (tgt) (cons "pkg" (format "%s" tgt)))
+        :format-summary (lambda (_plan)
+                          (when extra-lines
+                            (list (cons "Sprites" extra-lines))))
+        :async-p t)
+      (hitl-plan-register-op 'stay-ui 'run :apply #'ignore)
+      (let* ((hitl-plan-ui-follow nil)
+             (plan (hitl-plan-create :domain 'stay-ui
+                                     :targets '(s1 s2 s3 s4 s5)
+                                     :ops '(run)))
+             (buf (hitl-plan-review plan nil)))
+        (with-current-buffer buf
+          (hitl-plan-ui-test--goto-step 4)
+          (forward-char 5)
+          (let ((col (current-column)))
+            (setq extra-lines '("w0: 1.0s" "w1: 2.0s" "w2: 3.0s"))
+            (setf (hitl-plan-step-status (car (hitl-plan-steps plan))) 'active)
+            (hitl-plan-ui-refresh-plan plan)
+            (let ((step-at-pt (get-text-property (line-beginning-position) 'hitl-plan-step)))
+              (should step-at-pt)
+              (should (= 4 (hitl-plan-step-id step-at-pt)))
+              (should (= col (current-column))))))))))
 
 (ert-deftest hitl-plan-ui-test/multiline-operations-and-tight-columns ()
   "Operations render one per line and task columns shrink to content width."
@@ -922,7 +954,7 @@
                                   :targets '((:file "a" :name "A")))))
       (with-current-buffer (hitl-plan-review plan nil)
         (let ((content (buffer-string)))
-          (should (string-match-p "Operations:  1\\. plain \"argument\"" content))
+          (should (string-match-p "Operations:\n      1\\. plain \"argument\"" content))
           (should (< (string-match "Progress:" content)
                      (string-match "Operations:" content)
                      (string-match "Run:" content)))))
@@ -931,7 +963,7 @@
         (should (string-match-p "Operations:" (buffer-string)))))
     (let ((plan (hitl-plan-ui-test--plan)))
       (with-current-buffer (hitl-plan-review plan nil)
-        (should (string-match-p "Operations:  1\\. mark" (buffer-string))))
+        (should (string-match-p "Operations:\n      1\\. mark" (buffer-string))))
       (hitl-plan-add-op plan 'other '((:file "b" :name "B")))
       (setf (hitl-plan-steps plan)
             (seq-remove (lambda (step)
@@ -945,8 +977,35 @@
     (let ((plan (hitl-plan-create :domain 'stub :ops '(mark long-name)
                                   :targets '((:file "a" :name "A")))))
       (with-current-buffer (hitl-plan-review plan nil)
-        (should (string-match-p "Operations:.*mark\n.*a description longer than twenty-four columns"
+        (should (string-match-p "Operations:\n      1\\. mark\n      2\\. a description longer than twenty-four columns"
                                 (buffer-string)))))))
+
+(ert-deftest hitl-plan-ui-test-header-legend-formatting ()
+  "Legend has space after Recover, no space in multi-key bindings, confirm under Decide, and unbolded labels."
+  (hitl-plan-ui-test--with-env
+    (hitl-plan-register-domain 'async-hdr :async-p t)
+    (hitl-plan-register-op 'async-hdr 'noop :apply #'ignore)
+    (let ((plan (hitl-plan-create :domain 'async-hdr
+                                  :targets '((:file "a" :name "A"))
+                                  :ops '(noop))))
+      (with-current-buffer (hitl-plan-review plan nil)
+        (let ((s (buffer-string)))
+          (should (string-match-p "^Recover: \\[r\\]" s))
+          (should (string-match-p "\\[bx\\]" s))
+          (should (string-match-p "\\[bc\\]" s))
+          (should (string-match-p "\\[bd\\]" s))
+          (should-not (string-match-p "\\[b [a-z]\\]" s))
+          (should (string-match-p "^Decide:.*\\[i\\] +confirm" s))
+          (should-not (string-match-p "^Async:.*confirm" s)))
+        ;; Heading is bold, [key] is bold+help-key-binding, label has no bold face.
+        (goto-char (point-min))
+        (should (search-forward "Run:" nil t))
+        (should (eq 'bold (get-text-property (match-beginning 0) 'face)))
+        (should (search-forward "[c/x]" nil t))
+        (should (equal '(bold help-key-binding)
+                       (get-text-property (match-beginning 0) 'face)))
+        (should (search-forward "execute" nil t))
+        (should-not (get-text-property (match-beginning 0) 'face))))))
 
 (ert-deftest hitl-plan-ui-test-lowercase-prefix-bindings ()
   "Former uppercase commands use lowercase two-key sequences."
