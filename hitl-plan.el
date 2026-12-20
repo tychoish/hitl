@@ -69,6 +69,9 @@
 (require 'subr-x)
 
 (declare-function hitl-plan-ui-refresh-plan "hitl-plan-ui" (plan))
+(declare-function hitl-plan-decide-register "hitl-plan-decide" ())
+(declare-function hitl-plan-decide-policy "hitl-plan-decide" (step))
+(declare-function hitl-plan-decide-resolve "hitl-plan-decide" (target policy))
 
 (defgroup hitl-plan nil
   "Resumable bulk action plans."
@@ -402,6 +405,10 @@ replacement ops for step editing.  Returns the `hitl-plan-op-spec'."
 (defun hitl-plan-get-op (domain name)
   "Return the `hitl-plan-op-spec' NAME in DOMAIN, falling back to domain t."
   (let ((name (if (stringp name) (intern name) name)))
+    (when (and (eq name 'decide)
+               (not (map-elt hitl-plan--op-registry (cons t name))))
+      (require 'hitl-plan-decide)
+      (hitl-plan-decide-register))
     (or (gethash (cons domain name) hitl-plan--op-registry)
         (gethash (cons t name) hitl-plan--op-registry))))
 
@@ -835,7 +842,15 @@ Saved plans are looked for in DIRECTORY (default `hitl-plan-directory')."
 
 (defun hitl-plan--make-step (id target op)
   "Return a pending step with ID for TARGET and OP."
-  (hitl-plan-step--make :id id :target target :op op))
+  (if (eq (hitl-plan-op-name op) 'decide)
+      (progn
+        (require 'hitl-plan-decide)
+        (let* ((step (hitl-plan-step--make :id id :target target :op op))
+               (policy (hitl-plan-decide-policy step)))
+          (hitl-plan-decide-resolve target policy)
+          (setf (hitl-plan-step-meta step) (list :policy policy))
+          step))
+    (hitl-plan-step--make :id id :target target :op op)))
 
 (cl-defun hitl-plan-create
     (&key (domain 'file-target) scope targets ops description
@@ -866,6 +881,10 @@ Ordered execution does not use the domain's batch driver."
                                               hitl-plan-directory)))))))
     (user-error "Plan %s already exists" id))
   (let* ((norm-ops (seq-map #'hitl-plan--normalize-op ops))
+         (_ (when (and (not (eq execution 'steps))
+                       (seq-some (lambda (op) (eq (hitl-plan-op-name op) 'decide))
+                                 norm-ops))
+              (user-error "Decisions require ordered execution")))
          (norm-ops (if (eq execution 'steps)
                        norm-ops
                      (hitl-plan-order-ops domain norm-ops)))
@@ -980,6 +999,10 @@ produced from the step operation's :alternatives callback and the domain's
           (push norm result))))
     (nreverse result)))
 
+(defvar hitl-plan-step-operation-changed-functions nil
+  "Hook called with (PLAN STEPS) after changing operations, before saving.
+Domains may initialize metadata and trusted decision steps for the new ops.")
+
 (defun hitl-plan-set-step-op (plan step new-op &optional matching)
   "Replace STEP's operation in PLAN with NEW-OP, save, and return PLAN.
 When MATCHING is non-nil (a predicate on a step), update every editable
@@ -1032,6 +1055,7 @@ resets failed, missing, or skipped edited steps to pending."
                  (seq-some (lambda (s) (eq (hitl-plan-step-status s) 'pending))
                            (hitl-plan-steps plan)))
         (setf (hitl-plan-status plan) 'paused))
+      (run-hook-with-args 'hitl-plan-step-operation-changed-functions plan targets)
       (hitl-plan-save plan))))
 
 (defun hitl-plan-reset (plan &optional statuses)
@@ -1208,6 +1232,11 @@ A nil RESPONSE is a valid answer; resolving a step twice is an error."
     (unless (eq (hitl-plan-step-status step) 'waiting)
       (user-error "Step %s is not waiting" step-id))
     (hitl-plan--check-data response)
+    (when (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
+      (require 'hitl-plan-decide)
+      (when (hitl-plan-restricted-p)
+        (user-error "Decision answers require human interaction"))
+      (hitl-plan-decide-resolve (hitl-plan-step-target step) (cons 'set response)))
     (setf (hitl-plan-step-response step) response
           (hitl-plan-step-status step) 'ready)
     (hitl-plan--record-event plan step 'resolved)
@@ -1378,11 +1407,13 @@ until `hitl-plan-complete-step' is called."
 
 (defun hitl-plan--resolve (plan step)
   "Resolve STEP's target through PLAN's domain, or nil."
-  (when-let* ((domain (hitl-plan-get-domain (hitl-plan-domain plan)))
-              (resolver (hitl-plan-domain-resolve-target domain)))
-    (condition-case nil
-        (funcall resolver (hitl-plan-step-target step))
-      (error nil))))
+  (if (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
+      (hitl-plan-step-target step)
+    (when-let* ((domain (hitl-plan-get-domain (hitl-plan-domain plan)))
+                (resolver (hitl-plan-domain-resolve-target domain)))
+      (condition-case nil
+          (funcall resolver (hitl-plan-step-target step))
+        (error nil)))))
 
 (defun hitl-plan-run-step (plan step op &optional resolved)
   "Run pending or ready STEP of PLAN under OP, quit-safely, and save PLAN.
@@ -1869,53 +1900,34 @@ continues where this one stopped."
         (if (null step)
             (when (null (hitl-plan--async-session-active-steps session))
               (hitl-plan--async-finish session))
-          (let ((proceed t))
-            (when (hitl-plan--async-session-confirm-step session)
-              (let ((wait-t0 (float-time))
-                    (dom (hitl-plan-get-domain (hitl-plan-domain plan))))
-                (setq proceed
-                      (y-or-n-p
-                       (format "Proceed with step %s (%s)? "
-                               (hitl-plan-step-id step)
-                               (or (when-let* ((fmt (and dom (hitl-plan-domain-format-target dom)))
-                                               (cols (ignore-errors (funcall fmt (hitl-plan-step-target step)))))
-                                     (cdr cols))
-                                   (hitl-plan-op-name (hitl-plan-step-op step))))))
-                (cl-incf (hitl-plan--async-session-wait-time session)
-                         (max 0.0 (- (float-time) wait-t0)))))
-            (if (not proceed)
-                (progn
-                  (setf (hitl-plan--async-session-paused session) t)
-                  (if (null (hitl-plan--async-session-active-steps session))
-                      (hitl-plan--async-finish session)
-                    (hitl-plan--refresh-ui-safe plan)))
-              (let* ((t0 (float-time))
-                     (hitl-plan-restricted (or hitl-plan-restricted (hitl-plan-origin-mcp-p plan)))
-                     (status nil))
-                (unless (hitl-plan--async-session-span-start session)
-                  (setf (hitl-plan--async-session-span-start session) t0))
-                (cl-incf (hitl-plan--async-session-attempted session))
-                (setq status (hitl-plan-run-step plan step (hitl-plan-step-op step)))
-                (let ((now (float-time)))
-                  (if (eq status 'active)
-                      (push (cons (hitl-plan-step-id step) t0)
-                            (hitl-plan--async-session-active-steps session))
-                    (setf (hitl-plan-step-duration step) (max 0.0 (- now t0)))
-                    (hitl-plan-save plan)
-                    (when (null (hitl-plan--async-session-active-steps session))
-                      (when-let* ((span (hitl-plan--async-session-span-start session)))
-                        (cl-incf (hitl-plan--async-session-active-time session)
-                                 (max 0.0 (- now span)))
-                        (setf (hitl-plan--async-session-span-start session) nil)))
-                    (when (and (eq status 'failed)
-                               (hitl-plan--async-session-pause-on-error session))
-                      (setf (hitl-plan--async-session-paused session) t))))
-                (hitl-plan--refresh-ui-safe plan)
-                (cond
-                 ((hitl-plan--async-more-work-p session)
-                  (hitl-plan--async-schedule session (when (eq status 'active) 0.0)))
-                 ((null (hitl-plan--async-session-active-steps session))
-                  (hitl-plan--async-finish session))))))))))))
+          (let* ((t0 (float-time))
+                 (hitl-plan-restricted
+                  (or hitl-plan-restricted (hitl-plan-origin-mcp-p plan)))
+                 (status nil))
+            (unless (hitl-plan--async-session-span-start session)
+              (setf (hitl-plan--async-session-span-start session) t0))
+            (cl-incf (hitl-plan--async-session-attempted session))
+            (setq status (hitl-plan-run-step plan step (hitl-plan-step-op step)))
+            (let ((now (float-time)))
+              (if (eq status 'active)
+                  (push (cons (hitl-plan-step-id step) t0)
+                        (hitl-plan--async-session-active-steps session))
+                (setf (hitl-plan-step-duration step) (max 0.0 (- now t0)))
+                (hitl-plan-save plan)
+                (when (null (hitl-plan--async-session-active-steps session))
+                  (when-let* ((span (hitl-plan--async-session-span-start session)))
+                    (cl-incf (hitl-plan--async-session-active-time session)
+                             (max 0.0 (- now span)))
+                    (setf (hitl-plan--async-session-span-start session) nil)))
+                (when (and (eq status 'failed)
+                           (hitl-plan--async-session-pause-on-error session))
+                  (setf (hitl-plan--async-session-paused session) t))))
+            (hitl-plan--refresh-ui-safe plan)
+            (cond
+             ((hitl-plan--async-more-work-p session)
+              (hitl-plan--async-schedule session (when (eq status 'active) 0.0)))
+             ((null (hitl-plan--async-session-active-steps session))
+              (hitl-plan--async-finish session))))))))))
 
 (defun hitl-plan--find-step (plan step-id)
   "Return the step with STEP-ID in PLAN, or signal `user-error'."
@@ -2045,7 +2057,9 @@ and ON-FINISH configure execution.  Does not block Emacs between steps."
                    :pause-on-error eff-pause-err
                    :start-time (float-time)
                    :on-finish on-finish)))
-    (setf (hitl-plan-status plan) 'running)
+    (setf (hitl-plan-status plan) 'running
+          (hitl-plan-metadata plan)
+          (plist-put (hitl-plan-metadata plan) :confirm-step eff-confirm))
     (hitl-plan-save plan)
     (setf (map-elt hitl-plan--async-sessions key) session)
     (unless noninteractive

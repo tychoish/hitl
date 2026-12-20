@@ -29,21 +29,21 @@ jobs:
         with:
           elpaish: true
           cache: true
-          dependencies: "mcpkit"
+          dependencies: "mcpkit logx"
 
       - name: Run ERT Tests
         uses: tychoish/elisp-ci@main
         with:
           elpaish: true
           cache: true
-          dependencies: "mcpkit"
+          dependencies: "mcpkit logx"
 
       - name: Measure Code Coverage
         uses: tychoish/elisp-ci/coverage@main
         with:
           elpaish: true
           cache: true
-          dependencies: "mcpkit"
+          dependencies: "mcpkit logx"
           report-format: "lcov"
           output-file: "coverage/lcov.info"
 

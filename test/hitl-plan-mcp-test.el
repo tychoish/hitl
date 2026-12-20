@@ -57,6 +57,30 @@
                  "plan_status" "plan_discard" "plan_execute"))
       (should (gethash n tools)))))
 
+(ert-deftest hitl-plan-decide-mcp-risky-stops ()
+  (hitl-plan-mcp-test--with-env
+    (let* ((result (hitl-plan-mcp-create
+                    :domain "stub" :execution "steps" :show :json-false
+                    :ops [(:op "decide")]
+                    :targets [(:id "cleanup" :prompt "Remove?"
+                                   :options [(:value "keep" :label "Keep")
+                                             (:value "remove" :label "Remove")]
+                                   :default "keep" :risky t)]))
+           (plan (and (plist-get result :plan_id)
+                      (hitl-plan-get (plist-get result :plan_id)))))
+      (should-not (plist-get result :error))
+      (should (eq (hitl-plan-execution plan) 'steps))
+      (hitl-plan-execute plan)
+      (let ((step (car (hitl-plan-steps plan))))
+        (should (eq (hitl-plan-step-status step) 'waiting))
+        (let ((hitl-plan-restricted t))
+          (should-error (hitl-plan-resolve-step plan (hitl-plan-step-id step) "remove")
+                        :type 'user-error))
+        (setf (hitl-plan-step-meta step) '(:policy assume-default)
+              (hitl-plan-step-status step) 'pending)
+        (hitl-plan-execute plan)
+        (should (eq (hitl-plan-step-status step) 'failed))))))
+
 (ert-deftest hitl-plan-mcp-test/domains-and-ops ()
   (hitl-plan-mcp-test--with-env
     (let ((doms (plist-get (hitl-plan-mcp-test--call "plan_domains" nil) :domains)))

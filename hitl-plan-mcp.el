@@ -417,11 +417,36 @@ marked `:origin mcp' (never taken from ARGS), so it is untrusted: see
            (note (plist-get args :note))
            (_ (when (and (eq log-notes 'one) (null note))
                 (error "`note' is required when log_notes is `one'")))
-           (targets (hitl-plan-mcp--cleaning-buffers
-                      (hitl-plan-mcp--targets domain args explicit)))
+           (decisions (seq-every-p
+                       (lambda (op) (eq (hitl-plan-op-name op) 'decide)) ops))
+           (execution (or (plist-get args :execution)
+                          (if decisions "steps" "bulk")))
+           (_ (unless (member execution '("bulk" "steps"))
+                (user-error "Unknown execution mode: %s" execution)))
+           (_ (when (and decisions (not (equal execution "steps")))
+                (user-error "Decisions require ordered execution")))
+           (targets
+            (if decisions
+                (mapcar
+                 (lambda (target)
+                   (list :id (hitl-plan-mcp--json-get target 'id)
+                         :prompt (hitl-plan-mcp--json-get target 'prompt)
+                         :options
+                         (mapcar
+                          (lambda (option)
+                            (cons (hitl-plan-mcp--json-get option 'value)
+                                  (hitl-plan-mcp--json-get option 'label)))
+                          (append (hitl-plan-mcp--json-get target 'options) nil))
+                         :default (hitl-plan-mcp--json-get target 'default)
+                         :context (hitl-plan-mcp--json-get target 'context)
+                         :risky (eq (hitl-plan-mcp--json-get target 'risky) t)))
+                 explicit)
+              (hitl-plan-mcp--cleaning-buffers
+               (hitl-plan-mcp--targets domain args explicit))))
            (_ (hitl-plan-mcp--check-count (* (length targets) (length ops))))
            (plan (hitl-plan-create
                   :domain domain :targets targets :ops ops
+                  :execution (intern execution)
                   :scope (plist-get args :scope)
                   :directory (hitl-plan-mcp--directory args)
                   :metadata (list :origin 'mcp)
@@ -525,6 +550,8 @@ background and the result reports its current status."
   :description "Create and save a bulk action plan (targets x operations) and open its review buffer.  Nothing is modified until executed.  Only queueable operations are accepted; log_notes `each' is rejected."
   :input-schema '(:type "object"
                   :properties (:domain (:type "string" :description "Domain name; default file-target")
+                               :execution (:type "string" :enum ["bulk" "steps"]
+                                           :description "Execution mode; decisions use steps")
                                :targets (:type "array" :items (:type "object")
                                          :description "Targets as the domain defines (file-target: {file, line, pos, snippet})")
                                :scope (:type "object" :description "Domain-defined scope, used to build targets when targets is omitted")

@@ -21,10 +21,15 @@
 (require 'seq)
 (require 'subr-x)
 (require 'hitl-plan)
+(require 'hitl-plan-decide)
+(require 'transient)
 
 (declare-function annotated-completing-read "annotated-completing-read")
 (declare-function hitl--update-indicator "hitl-ui")
 (defvar hitl-indicator-mode)
+
+(defvar-local hitl-plan-ui--open-decisions nil
+  "IDs of expanded decision steps in this buffer.")
 
 (defface hitl-plan-pending-face
   '((t :inherit default))
@@ -185,7 +190,15 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
   (let* ((domain (hitl-plan-get-domain (hitl-plan-domain plan)))
          (fmt (and domain (hitl-plan-domain-format-target domain)))
          (target (hitl-plan-step-target step))
-         (cols (and fmt (ignore-errors (funcall fmt target))))
+         (cols (if (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
+                   (cons "" (format "decide: %s [%S > %S]%s"
+                                    (or (plist-get target :id) "decision")
+                                    (plist-get target :default)
+                                    (hitl-plan-decide-policy step)
+                                    (if (eq (hitl-plan-step-status step) 'waiting)
+                                        (concat " " (plist-get target :prompt))
+                                      "")))
+                 (and fmt (ignore-errors (funcall fmt target)))))
          (file (and (consp target) (plistp target) (plist-get target :file))))
     ;; Show the full (abbreviated) path, not just the name, so look-alike
     ;; files in different directories can be told apart.  Both columns are
@@ -295,7 +308,10 @@ MULTI-OP adds an op column.  Optional WIDTHS is a plist from
     ("Plan" ("a" "add op" hitl-plan-ui-add-op)
      ("n" "note" hitl-plan-ui-edit-note)
      ("L" "log-notes" hitl-plan-ui-cycle-log-notes)
-     ("d/k" "discard" hitl-plan-ui-discard))
+     ("k" "discard" hitl-plan-ui-discard))
+    ("Decide" ("d" "choose" hitl-plan-ui-decision)
+     ("TAB" "fold" hitl-plan-ui-toggle-decision)
+     ("B" "policy" hitl-plan-ui-set-decision-policies))
     ("Other" ("RET" "visit" hitl-plan-ui-visit-target)
      ("g" "refresh" hitl-plan-ui-refresh)
      ("t" "follow" hitl-plan-ui-toggle-follow)
@@ -466,6 +482,17 @@ step finishes, lands on the first actionable step instead of a done one."
       (dolist (step (hitl-plan-steps plan))
         (let ((start (point)))
           (insert (hitl-plan-ui--format-step plan step multi widths))
+          (when (memq (hitl-plan-step-id step) hitl-plan-ui--open-decisions)
+            (let* ((target (hitl-plan-step-target step))
+                   (detail-start (point)))
+              (dolist (detail (list (plist-get target :prompt)
+                                    (plist-get target :context)
+                                    (plist-get target :options)
+                                    (hitl-plan-step-response step)
+                                    (hitl-plan-step-history step)))
+                (when detail
+                  (insert "    " (hitl-plan-ui-clean-string detail 1000) "\n")))
+              (add-text-properties detail-start (point) (list 'hitl-plan-step step))))
           (when (and (null active-pos)
                      (eq (hitl-plan-step-status step) 'active))
             (setq active-pos start
@@ -612,6 +639,150 @@ DOMAIN restrict both the picker and the lookup of PLAN-ID."
                           (user-error "No such plan: %s" id)))))
 
 ;;; Commands
+
+(defun hitl-plan-ui-toggle-decision ()
+  "Toggle details for the decision at point."
+  (interactive)
+  (let* ((step (hitl-plan-ui--step))
+         (step-id (hitl-plan-step-id step)))
+    (unless (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
+      (user-error "No decision at point"))
+    (setq hitl-plan-ui--open-decisions
+          (if (memq step-id hitl-plan-ui--open-decisions)
+              (remq step-id hitl-plan-ui--open-decisions)
+            (cons step-id hitl-plan-ui--open-decisions)))
+    (hitl-plan-ui--render (hitl-plan-ui--plan))))
+
+(defun hitl-plan-ui-set-decision-policy (plan step policy)
+  "Set POLICY on decision STEP of PLAN; answer and resume a waiting step."
+  (unless (memq (hitl-plan-step-status step) '(pending waiting))
+    (user-error "Only pending or waiting decisions can be edited"))
+  (if (and (eq (hitl-plan-step-status step) 'waiting)
+           (eq (car-safe policy) 'set)
+           (not (hitl-plan-restricted-p)))
+      (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)
+    (hitl-plan-decide-check-policy plan step policy))
+  (setf (hitl-plan-step-meta step)
+        (plist-put (hitl-plan-step-meta step) :policy policy))
+  (let ((result (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)))
+    (if (and (eq (hitl-plan-step-status step) 'waiting)
+             (plist-member result :value))
+        (progn
+          (hitl-plan-resolve-step plan (hitl-plan-step-id step)
+                                  (plist-get result :value))
+          (if (hitl-plan-async-plan-p plan)
+              (hitl-plan-execute-async plan)
+            (hitl-plan-execute plan)))
+      (hitl-plan-save plan)))
+  (hitl-plan-ui-refresh-plan plan))
+
+(defun hitl-plan-ui-set-decision-policies (policy)
+  "Set POLICY on unfinished decisions, validating all before changing any.
+Resolve waiting decisions when POLICY supplies a value, then resume once."
+  (interactive
+   (list (let ((choice (completing-read "Decision policy: "
+                                       '("assume-default" "must-stop" "set") nil t)))
+           (if (equal choice "set")
+               (cons 'set (read (read-string "Preset value (Lisp data): ")))
+             (intern choice)))))
+  (let* ((plan (hitl-plan-ui--plan))
+         (steps (seq-filter
+                 (lambda (step)
+                   (and (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
+                        (memq (hitl-plan-step-status step) '(pending waiting))))
+                 (hitl-plan-steps plan)))
+         (answered nil))
+    (dolist (step steps)
+      (if (and (eq (hitl-plan-step-status step) 'waiting)
+               (eq (car-safe policy) 'set)
+               (not (hitl-plan-restricted-p)))
+          (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)
+        (hitl-plan-decide-check-policy plan step policy)))
+    (dolist (step steps)
+      (setf (hitl-plan-step-meta step)
+            (plist-put (hitl-plan-step-meta step) :policy policy))
+      (when (eq (hitl-plan-step-status step) 'waiting)
+        (let ((result (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)))
+          (when (plist-member result :value)
+            (hitl-plan-resolve-step plan (hitl-plan-step-id step)
+                                    (plist-get result :value))
+            (setq answered t)))))
+    (hitl-plan-save plan)
+    (when answered
+      (if (hitl-plan-async-plan-p plan)
+          (hitl-plan-execute-async plan)
+        (hitl-plan-execute plan)))
+    (hitl-plan-ui--render plan)))
+
+(defun hitl-plan-ui--decision-suffixes (plan step)
+  "Build unique option and policy suffixes for STEP in PLAN."
+  (let* ((options (plist-get (hitl-plan-step-target step) :options))
+         (buffer (current-buffer))
+         (index 0)
+         (suffixes
+          (mapcar
+           (lambda (option)
+             (when (>= index 26)
+               (user-error "Decision menus support at most 26 options"))
+             (prog1
+                 (list (char-to-string (+ ?a index))
+                       (hitl-plan-ui-clean-string (cdr option))
+                       (lambda ()
+                         (interactive)
+                         (with-current-buffer buffer
+                           (hitl-plan-ui-set-decision-policy
+                            plan step (cons 'set (car option))))))
+               (setq index (1+ index))))
+           options)))
+    (dolist (entry '(("A" "Assume default" assume-default)
+                     ("M" "Must stop" must-stop)
+                     ("S" "Set value" set)))
+      (let ((policy (nth 2 entry)))
+        (setq suffixes
+              (append suffixes
+                      (list (list (car entry) (cadr entry)
+                                  (lambda ()
+                                    (interactive)
+                                    (with-current-buffer buffer
+                                      (hitl-plan-ui-set-decision-policy
+                                       plan step
+                                       (if (eq policy 'set)
+                                           (cons 'set
+                                                 (car (nth
+                                                       (string-to-number
+                                                        (completing-read
+                                                         "Option index: "
+                                                         (mapcar
+                                                          #'number-to-string
+                                                          (number-sequence
+                                                           0 (1- (length options))))
+                                                         nil t))
+                                                       options)))
+                                         policy))))))))))
+    (let ((keys (mapcar #'car suffixes)))
+      (unless (= (length keys) (length (seq-uniq keys #'equal)))
+        (user-error "Decision menu key collision")))
+    suffixes))
+
+(transient-define-prefix hitl-plan-ui--decision-menu ()
+  "Choose a decision policy or answer."
+  [:class transient-column
+   :setup-children
+   (lambda (_children)
+     (pcase-let ((`(,plan ,step ,buffer) (oref transient--prefix scope)))
+       (with-current-buffer buffer
+         (transient-parse-suffixes
+          'hitl-plan-ui--decision-menu
+          (hitl-plan-ui--decision-suffixes plan step)))))])
+
+(defun hitl-plan-ui-decision ()
+  "Open an option transient for the decision at point."
+  (interactive)
+  (let ((step (hitl-plan-ui--step)))
+    (unless (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
+      (user-error "No decision at point"))
+    (transient-setup 'hitl-plan-ui--decision-menu nil nil
+                     :scope (list (hitl-plan-ui--plan) step (current-buffer)))))
 
 (defun hitl-plan-ui--plan ()
   "Return the buffer's plan or signal `user-error'."
@@ -1070,7 +1241,9 @@ For callers (such as the MCP tools) that change PLAN outside the buffer."
   "C"       #'hitl-plan-ui-reset
   "R"       #'hitl-plan-ui-regenerate
   "f"       #'hitl-plan-ui-recover-step
-  "d"       #'hitl-plan-ui-discard
+  "d"       #'hitl-plan-ui-decision
+  "TAB"     #'hitl-plan-ui-toggle-decision
+  "B"       #'hitl-plan-ui-set-decision-policies
   "k"       #'hitl-plan-ui-discard
   ","       #'hitl-plan-ui-command
   "q"       #'quit-window)
