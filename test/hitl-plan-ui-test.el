@@ -1056,5 +1056,75 @@
       (dolist (key (split-string (car entry) "/"))
         (should (eq (keymap-lookup hitl-plan-mode-map key) (nth 2 entry)))))))
 
+(ert-deftest hitl-plan-ui-test/follow-advances-through-halted-decisions ()
+  "Follow mode moves point to each waiting decision as halted execution progresses."
+  (hitl-plan-ui-test--with-env
+    (require 'hitl-plan-decide)
+    (let* ((hitl-plan-ui-follow t)
+           (plan (hitl-plan-create
+                  :domain 'stub :execution 'steps :ops '(decide)
+                  :targets '((:id d1 :prompt "First?"
+                                  :options ((nil . "No") (t . "Yes"))
+                                  :default nil :risky t)
+                             (:id d2 :prompt "Second?"
+                                  :options ((nil . "No") (t . "Yes"))
+                                  :default nil :risky t)))))
+      (hitl-plan-insert-steps
+       plan 2 '((:op mark :target (:file "a.org" :name "Alpha"))))
+      (with-current-buffer (hitl-plan-review plan nil)
+        (should (string-match-p "(follow)" (buffer-string)))
+        (hitl-plan-ui-execute)
+        (let ((s1 (get-text-property (line-beginning-position) 'hitl-plan-step)))
+          (should s1)
+          (should (= 1 (hitl-plan-step-id s1)))
+          (should (eq 'waiting (hitl-plan-step-status s1)))
+          (should (looking-at "\\[\\?\\]"))
+          (should (eq 'hitl-plan-waiting-face (get-text-property (point) 'face)))
+          ;; Answering step 1 runs mark (step 3) and halts on d2 (step 2); point jumps to 2.
+          (hitl-plan-ui-set-decision-policy plan s1 '(set . t)))
+        (let ((s2 (get-text-property (line-beginning-position) 'hitl-plan-step)))
+          (should s2)
+          (should (= 2 (hitl-plan-step-id s2)))
+          (should (eq 'waiting (hitl-plan-step-status s2)))
+          (hitl-plan-ui-set-decision-policy plan s2 '(set . t)))
+        (should (eq 'complete (hitl-plan-status plan)))))))
+
+(ert-deftest hitl-plan-ui-test/toggle-follow-jumps-to-waiting-step ()
+  "Toggling follow mode on jumps straight to a halted waiting step."
+  (hitl-plan-ui-test--with-env
+    (let* ((hitl-plan-ui-follow nil)
+           (plan (hitl-plan-ui-test--plan 'paused))
+           (steps (hitl-plan-steps plan)))
+      (setf (hitl-plan-step-status (nth 0 steps)) 'done
+            (hitl-plan-step-status (nth 1 steps)) 'waiting)
+      (with-current-buffer (hitl-plan-review plan nil)
+        ;; Fresh open lands on the waiting step ahead of pending step 3.
+        (should (= 2 (hitl-plan-step-id
+                      (get-text-property (line-beginning-position) 'hitl-plan-step))))
+        (hitl-plan-ui-test--goto-step 1)
+        (hitl-plan-ui-toggle-follow)
+        (should hitl-plan-ui-follow)
+        (should (= 2 (hitl-plan-step-id
+                      (get-text-property (line-beginning-position) 'hitl-plan-step))))
+        (hitl-plan-ui-toggle-follow)
+        (should-not hitl-plan-ui-follow)))))
+
+(ert-deftest hitl-plan-ui-test/follow-advances-on-execute-one-and-failed ()
+  "Follow mode advances on `execute-one' and lands on a halted failed step."
+  (hitl-plan-ui-test--with-env
+    (let* ((hitl-plan-ui-follow t)
+           (plan (hitl-plan-ui-test--plan)))
+      (with-current-buffer (hitl-plan-review plan nil)
+        (hitl-plan-ui-execute-one)
+        (should (= 2 (hitl-plan-step-id
+                      (get-text-property (line-beginning-position) 'hitl-plan-step))))
+        ;; Step 2 fails (:gone t); follow keeps point on the failed step.
+        (hitl-plan-ui-execute-one)
+        (should (= 2 (hitl-plan-step-id
+                      (get-text-property (line-beginning-position) 'hitl-plan-step))))
+        (should (eq 'failed
+                    (hitl-plan-step-status
+                     (get-text-property (line-beginning-position) 'hitl-plan-step))))))))
+
 (provide 'hitl-plan-ui-test)
 ;;; hitl-plan-ui-test.el ends here

@@ -96,6 +96,34 @@ POLICY is `assume-default', `must-stop', or (set . VALUE)."
    response (or (plist-get (hitl-plan-step-request hitl-plan-current-step) :policy)
                 'must-stop)))
 
+(defun hitl-plan-decide-answer-step (plan step response &optional answerer)
+  "Record a human RESPONSE on pending, waiting, or ready decision STEP.
+Validates RESPONSE against STEP's options and rejects restricted callers.
+Sets status to `ready', records `:answered-by' and `:answered-at' plus a
+`resolved' history event, and saves PLAN.  Leaves `:policy' unchanged so
+risky decisions retain `must-stop'."
+  (when (hitl-plan-restricted-p)
+    (user-error "Decision answers require human interaction"))
+  (unless (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
+    (user-error "Not a decision step: %s" (hitl-plan-step-id step)))
+  (let ((status (hitl-plan-step-status step)))
+    (unless (memq status '(pending waiting ready))
+      (user-error "Only pending, waiting, or ready decisions can be answered"))
+    (hitl-plan-decide-resolve (hitl-plan-step-target step) (cons 'set response))
+    (if (eq status 'waiting)
+        (hitl-plan-resolve-step plan (hitl-plan-step-id step) response answerer)
+      (let ((who (format "%s" (or answerer user-login-name "user")))
+            (now (hitl-plan--now)))
+        (hitl-plan--check-data response)
+        (setf (hitl-plan-step-response step) response
+              (hitl-plan-step-status step) 'ready
+              (hitl-plan-step-meta step)
+              (thread-first (copy-sequence (hitl-plan-step-meta step))
+                            (plist-put :answered-by who)
+                            (plist-put :answered-at now)))
+        (hitl-plan--record-event plan step 'resolved nil who)
+        (hitl-plan--save-transition plan)))))
+
 (defun hitl-plan-decide-register ()
   "Register the decision operation for every domain."
   (hitl-plan-register-op t 'decide

@@ -292,5 +292,143 @@
       (hitl-plan-execute risky-plan)
       (should (eq (cadar events) 'complete)))))
 
+(ert-deftest hitl-plan-decide-answer-step-preserves-risky-policy ()
+  "Explicit human answers on pending/ready risky steps keep `must-stop'."
+  (hitl-plan-decide-test--with-plan
+    (let* ((risky-plan (hitl-plan-create
+                        :domain 'decision-test :execution 'steps :ops '(decide)
+                        :targets '((:id wt1 :prompt "Delete wt1?"
+                                        :options ((nil . "Keep worktree")
+                                                  (t . "Delete worktree"))
+                                        :default nil :risky t))))
+           (risky-step (car (hitl-plan-steps risky-plan))))
+      (let ((hitl-plan-restricted t))
+        (should-error (hitl-plan-decide-answer-step risky-plan risky-step t)
+                      :type 'user-error))
+      (should-error (hitl-plan-decide-answer-step risky-plan risky-step 'invalid)
+                    :type 'user-error)
+      (hitl-plan-decide-answer-step risky-plan risky-step nil "alice")
+      (should (eq (hitl-plan-step-status risky-step) 'ready))
+      (should (eq (hitl-plan-step-response risky-step) nil))
+      (should (eq (hitl-plan-decide-policy risky-step) 'must-stop))
+      (should (equal (plist-get (hitl-plan-step-meta risky-step) :answered-by) "alice"))
+      (should (stringp (plist-get (hitl-plan-step-meta risky-step) :answered-at)))
+      ;; Can change mind while still ready.
+      (hitl-plan-decide-answer-step risky-plan risky-step t "bob")
+      (should (eq (hitl-plan-step-response risky-step) t))
+      (should (equal (plist-get (hitl-plan-step-meta risky-step) :answered-by) "bob"))
+      (hitl-plan-execute risky-plan)
+      (should (eq (hitl-plan-step-status risky-step) 'done))
+      (should (eq (hitl-plan-step-response risky-step) t))
+      (should (eq (hitl-plan-status risky-plan) 'complete))
+      (should-error (hitl-plan-decide-answer-step risky-plan risky-step nil)
+                    :type 'user-error))))
+
+(ert-deftest hitl-plan-decide-ui-bulk-risky-approval ()
+  "Bulk policy approves all risky decisions with common options and one confirm."
+  (require 'hitl-plan-ui)
+  (hitl-plan-decide-test--with-plan
+    (setf (hitl-plan-domain-resolve-target (hitl-plan-get-domain 'decision-test))
+          #'identity)
+    (let* ((applied nil)
+           (_ (hitl-plan-register-op 'decision-test 'delete-wt
+                :apply (lambda ()
+                         (push (plist-get hitl-plan-current-target :wt) applied))))
+           (wt-plan (hitl-plan-create
+                     :domain 'decision-test :execution 'steps
+                     :ops '(decide)
+                     :targets '((:id wt1 :prompt "Delete wt1?"
+                                     :options ((nil . "Keep worktree")
+                                               (t . "Delete worktree"))
+                                     :default nil :risky t)))))
+      (hitl-plan-insert-steps
+       wt-plan nil
+       '((:op delete-wt :target (:wt "wt1"))
+         (:op decide :target (:id wt2 :prompt "Delete wt2?"
+                                  :options ((nil . "Keep worktree")
+                                            (t . "Delete worktree"))
+                                  :default nil :risky t))
+         (:op delete-wt :target (:wt "wt2"))))
+      (with-temp-buffer
+        (hitl-plan-mode)
+        (setq hitl-plan-ui--plan wt-plan)
+        (let ((decide-steps (seq-filter
+                             (lambda (s) (eq (hitl-plan-op-name (hitl-plan-step-op s)) 'decide))
+                             (hitl-plan-steps wt-plan)))
+              (seen-choices nil)
+              (prompts nil))
+          ;; Interactive reader offers labeled common options.
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (_prompt cands &rest _)
+                       (setq seen-choices cands)
+                       "set: Delete worktree")))
+            (should (equal (hitl-plan-ui--read-decision-policy decide-steps)
+                           '(set . t)))
+            (should (member "set: Keep worktree" seen-choices))
+            (should (member "set: Delete worktree" seen-choices)))
+          ;; assume-default is still rejected on risky steps.
+          (should-error (hitl-plan-ui-set-decision-policies 'assume-default)
+                        :type 'user-error)
+          ;; Invalid option fails atomically before prompting.
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (p) (push p prompts) t)))
+            (should-error (hitl-plan-ui-set-decision-policies '(set . bad) t)
+                          :type 'user-error))
+          (should-not prompts)
+          ;; Declining confirmation aborts without modifying any step.
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (p) (push p prompts) nil)))
+            (should-error (hitl-plan-ui-set-decision-policies '(set . t) t)
+                          :type 'user-error))
+          (should (= 1 (length prompts)))
+          (should (seq-every-p (lambda (s) (eq (hitl-plan-step-status s) 'pending))
+                               decide-steps))
+          ;; Confirming approves all risky steps while keeping policy must-stop.
+          (setq prompts nil)
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (p) (push p prompts) t)))
+            (hitl-plan-ui-set-decision-policies '(set . t) t))
+          (should (= 1 (length prompts)))
+          (should (string-match-p "Delete worktree" (car prompts)))
+          (should (string-match-p "2 risky decision" (car prompts)))
+          (should (seq-every-p (lambda (s)
+                                 (and (eq (hitl-plan-step-status s) 'ready)
+                                      (eq (hitl-plan-step-response s) t)
+                                      (eq (hitl-plan-decide-policy s) 'must-stop)
+                                      (plist-get (hitl-plan-step-meta s) :answered-by)))
+                               decide-steps))
+          (should-not applied)
+          (should (string-match-p "-> Delete worktree (answered by " (buffer-string)))
+          ;; Executing runs the whole plan without stopping.
+          (hitl-plan-execute wt-plan)
+          (should (eq (hitl-plan-status wt-plan) 'complete))
+          (should (equal (sort applied #'string<) '("wt1" "wt2"))))))))
+
+(ert-deftest hitl-plan-decide-ui-bulk-risky-resumes-waiting ()
+  "Bulk approval resumes once when a risky decision is waiting."
+  (require 'hitl-plan-ui)
+  (hitl-plan-decide-test--with-plan
+    (let ((risky-plan (hitl-plan-create
+                       :domain 'decision-test :execution 'steps :ops '(decide)
+                       :targets '((:id d1 :prompt "First?"
+                                       :options ((nil . "No") (t . "Yes"))
+                                       :default nil :risky t)
+                                  (:id d2 :prompt "Second?"
+                                       :options ((nil . "No") (t . "Yes"))
+                                       :default nil :risky t)))))
+      (hitl-plan-execute risky-plan)
+      (should (eq (hitl-plan-step-status (nth 0 (hitl-plan-steps risky-plan))) 'waiting))
+      (should (eq (hitl-plan-step-status (nth 1 (hitl-plan-steps risky-plan))) 'pending))
+      (with-temp-buffer
+        (hitl-plan-mode)
+        (setq hitl-plan-ui--plan risky-plan)
+        (hitl-plan-ui-set-decision-policies '(set . t))
+        (should (eq (hitl-plan-status risky-plan) 'complete))
+        (should (seq-every-p (lambda (s)
+                               (and (eq (hitl-plan-step-status s) 'done)
+                                    (eq (hitl-plan-step-response s) t)
+                                    (eq (hitl-plan-decide-policy s) 'must-stop)))
+                             (hitl-plan-steps risky-plan)))))))
+
 (provide 'hitl-plan-decide-test)
 ;;; hitl-plan-decide-test.el ends here

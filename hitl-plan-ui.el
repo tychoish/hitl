@@ -61,6 +61,11 @@
   "Face for currently executing `active' steps in review buffers."
   :group 'hitl-plan)
 
+(defface hitl-plan-waiting-face
+  '((t :inherit warning :weight bold))
+  "Face for halted `waiting' steps awaiting human input."
+  :group 'hitl-plan)
+
 ;;; Untrusted Text
 
 (defface hitl-plan-ui-title-face
@@ -69,7 +74,9 @@
   :group 'hitl-plan)
 
 (defcustom hitl-plan-ui-follow nil
-  "When non-nil, keep point on the first active step while a plan runs.
+  "When non-nil, move point to the active or next halted step on refresh.
+Prefers the first `active', `waiting', `failed', `ready', or `pending'
+step so approving a sequence of halted gates advances automatically.
 By default the plan buffer never moves point or scrolls on refresh."
   :type 'boolean
   :group 'hitl-plan)
@@ -84,10 +91,23 @@ By default the plan buffer never moves point or scrolls on refresh."
   :type 'natnum
   :group 'hitl-plan)
 
+(defvar-local hitl-plan-ui--plan nil
+  "The `hitl-plan' displayed in this review buffer.")
+
+(defvar-local hitl-plan-ui--default-directory nil
+  "Fallback working directory for the review buffer.")
+
+(defvar-local hitl-plan-ui--last-active-id nil
+  "Step ID most recently auto-scrolled to in this review buffer.")
+
 (defun hitl-plan-ui-toggle-follow ()
-  "Toggle `hitl-plan-ui-follow'."
+  "Toggle `hitl-plan-ui-follow' and refresh the current plan buffer."
   (interactive)
   (setq hitl-plan-ui-follow (not hitl-plan-ui-follow))
+  (when (and (derived-mode-p 'hitl-plan-mode) hitl-plan-ui--plan)
+    (when hitl-plan-ui-follow
+      (setq hitl-plan-ui--last-active-id nil))
+    (hitl-plan-ui--render hitl-plan-ui--plan))
   (message "hitl plan follow mode %s" (if hitl-plan-ui-follow "on" "off")))
 
 (defcustom hitl-plan-ui-key-column-gap 3
@@ -142,15 +162,6 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
         clean
       (concat "…" (truncate-string-to-width clean w (- w (1- width)))))))
 
-(defvar-local hitl-plan-ui--plan nil
-  "The `hitl-plan' displayed in this review buffer.")
-
-(defvar-local hitl-plan-ui--default-directory nil
-  "Fallback working directory for the review buffer.")
-
-(defvar-local hitl-plan-ui--last-active-id nil
-  "Step ID most recently auto-scrolled to in this review buffer.")
-
 (defvar hitl-plan-resume-history nil
   "Minibuffer history for `hitl-plan-resume'.")
 
@@ -168,6 +179,8 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
   (pcase status
     ('done 'hitl-plan-done-face)
     ('active 'hitl-plan-active-face)
+    ('waiting 'hitl-plan-waiting-face)
+    ('ready 'hitl-plan-pending-face)
     ('failed 'hitl-plan-failed-face)
     ('skipped 'hitl-plan-skipped-face)
     ('missing 'hitl-plan-missing-face)
@@ -217,21 +230,29 @@ column 0 so untrusted text cannot spoof review-buffer headers."
          (target (hitl-plan-step-target step))
          (meta (hitl-plan-step-meta step))
          (cols (if (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
-                   (cons "" (format "decide: %s [%S > %S]%s%s"
-                                    (or (plist-get target :id) "decision")
-                                    (plist-get target :default)
-                                    (hitl-plan-decide-policy step)
-                                    (if (and (eq (hitl-plan-step-status step) 'done)
-                                             (plist-get meta :answered-by))
-                                        (format " (answered by %s%s)"
-                                                (plist-get meta :answered-by)
-                                                (if-let* ((at (plist-get meta :answered-at)))
-                                                    (concat " @ " at)
-                                                  ""))
-                                      "")
-                                    (if (eq (hitl-plan-step-status step) 'waiting)
-                                        (concat " " (plist-get target :prompt))
-                                      "")))
+                   (let* ((status (hitl-plan-step-status step))
+                          (answered (and (memq status '(done ready))
+                                         (plist-get meta :answered-by)))
+                          (choice-label
+                           (when answered
+                             (or (cdr (assoc (hitl-plan-step-response step)
+                                             (plist-get target :options)))
+                                 (format "%S" (hitl-plan-step-response step))))))
+                     (cons "" (format "decide: %s [%S > %S]%s%s"
+                                      (or (plist-get target :id) "decision")
+                                      (plist-get target :default)
+                                      (hitl-plan-decide-policy step)
+                                      (if answered
+                                          (format " -> %s (answered by %s%s)"
+                                                  choice-label
+                                                  answered
+                                                  (if-let* ((at (plist-get meta :answered-at)))
+                                                      (concat " @ " at)
+                                                    ""))
+                                        "")
+                                      (if (eq status 'waiting)
+                                          (concat " " (plist-get target :prompt))
+                                        ""))))
                  (and fmt (ignore-errors (funcall fmt target)))))
          (file (and (consp target) (plistp target) (plist-get target :file))))
     ;; Show the full (abbreviated) path, not just the name, so look-alike
@@ -303,7 +324,9 @@ MULTI-OP adds an op column.  Optional WIDTHS is a plist from
     (propertize
      (concat (propertize (pcase status
                            ('pending "[x] ")
+                           ('ready "[x] ")
                            ('active "[…] ")
+                           ('waiting "[?] ")
                            ('skipped "[ ] ")
                            ('done "[✓] ")
                            (_ "[!] "))
@@ -434,12 +457,14 @@ step finishes, lands on the first actionable step instead of a done one."
                                   wpt-col)))
                         (get-buffer-window-list (current-buffer) nil t)))
          (step-starts (make-hash-table :test #'eql))
-         restore first-pending active-pos active-id)
+         (first-by-status (make-hash-table :test #'eq))
+         restore)
     (erase-buffer)
-    (insert (propertize (format "HITL plan %s  [%s]%s%s\n"
+    (insert (propertize (format "HITL plan %s  [%s]%s%s%s\n"
                                 (hitl-plan-ui-clean-string (hitl-plan-id plan) 80)
                                 (hitl-plan-ui-clean-string (hitl-plan-status plan) 20)
                                 (if (hitl-plan-async-paused-p plan) " (paused)" "")
+                                (if hitl-plan-ui-follow " (follow)" "")
                                 (if (hitl-plan-origin-mcp-p plan) "  (created over MCP)" ""))
                         'face 'hitl-plan-ui-title-face)
             "\n")
@@ -569,60 +594,65 @@ step finishes, lands on the first actionable step instead of a done one."
                 (when detail
                   (insert "    " (hitl-plan-ui-clean-string detail 1000) "\n")))
               (add-text-properties detail-start (point) (list 'hitl-plan-step step))))
-          (when (and (null active-pos)
-                     (eq (hitl-plan-step-status step) 'active))
-            (setq active-pos start
-                  active-id (hitl-plan-step-id step)))
-          (when (and (null first-pending)
-                     (memq (hitl-plan-step-status step) '(pending skipped ready)))
-            (setq first-pending start))
-          (when (and prev-id (not prev-collected-p)
-                     (eql prev-id (hitl-plan-step-id step)))
-            (setq restore start))))
-      (cond
-       ((or fresh (and prev-collected-p (not restore)))
-        (goto-char (or first-pending first-step)))
-       ((and hitl-plan-ui-follow active-pos)
-        (goto-char active-pos)
-        (when (and win (window-live-p win)
-                   (not (equal active-id hitl-plan-ui--last-active-id)))
-          (set-window-point
-           win
-           (save-excursion
-             (goto-char active-pos)
-             (forward-line (- (round (* 0.6 (window-body-height win)))))
-             (point)))))
-       (restore
-        (goto-char restore)
-        (move-to-column prev-col))
-       (t
-        (goto-char (point-min))
-        (forward-line (1- prev-line))
-        (move-to-column prev-col)))
-      ;; Without follow mode, keep every window where it was.
-      (unless (or fresh hitl-plan-ui-follow)
-        (seq-do (lambda (entry)
-                  (pcase-let ((`(,w ,start-id ,start-line ,pt-id ,pt-line ,pt-col) entry))
-                    (when (window-live-p w)
-                      (let ((start-pos (and start-id (map-elt step-starts start-id))))
-                        (if start-pos
-                            (set-window-start w start-pos t)
-                          (save-excursion
-                            (goto-char (point-min))
-                            (forward-line (1- start-line))
-                            (set-window-start w (point) t))))
-                      (if (eq w (selected-window))
-                          (set-window-point w (point))
-                        (let ((pt-pos (and pt-id (map-elt step-starts pt-id))))
-                          (save-excursion
-                            (if pt-pos
-                                (goto-char pt-pos)
+          (let ((status (hitl-plan-step-status step))
+                (step-id (hitl-plan-step-id step)))
+            (unless (map-elt first-by-status status)
+              (setf (map-elt first-by-status status) (cons start step-id)))
+            (when (and prev-id (not prev-collected-p) (eql prev-id step-id))
+              (setq restore start)))))
+      (let* ((follow-entry (seq-some (lambda (st) (map-elt first-by-status st))
+                                     '(active waiting failed ready pending)))
+             (follow-pos (car follow-entry))
+             (follow-id (cdr follow-entry))
+             (first-actionable (or follow-pos
+                                   (car (map-elt first-by-status 'skipped))
+                                   first-step)))
+        (cond
+         ((or fresh (and prev-collected-p (not restore)))
+          (goto-char first-actionable))
+         ((and hitl-plan-ui-follow follow-pos)
+          (goto-char follow-pos)
+          (when (and win (window-live-p win)
+                     (not (equal follow-id hitl-plan-ui--last-active-id)))
+            (set-window-point win follow-pos)
+            (set-window-start
+             win
+             (save-excursion
+               (goto-char follow-pos)
+               (forward-line (- (round (* 0.4 (window-body-height win)))))
+               (point))
+             t)))
+         (restore
+          (goto-char restore)
+          (move-to-column prev-col))
+         (t
+          (goto-char (point-min))
+          (forward-line (1- prev-line))
+          (move-to-column prev-col)))
+        ;; Without follow mode, keep every window where it was.
+        (unless (or fresh hitl-plan-ui-follow)
+          (seq-do (lambda (entry)
+                    (pcase-let ((`(,w ,start-id ,start-line ,pt-id ,pt-line ,pt-col) entry))
+                      (when (window-live-p w)
+                        (let ((start-pos (and start-id (map-elt step-starts start-id))))
+                          (if start-pos
+                              (set-window-start w start-pos t)
+                            (save-excursion
                               (goto-char (point-min))
-                              (forward-line (1- pt-line)))
-                            (move-to-column pt-col)
-                            (set-window-point w (point))))))))
-                wins))
-      (setq hitl-plan-ui--last-active-id active-id)
+                              (forward-line (1- start-line))
+                              (set-window-start w (point) t))))
+                        (if (eq w (selected-window))
+                            (set-window-point w (point))
+                          (let ((pt-pos (and pt-id (map-elt step-starts pt-id))))
+                            (save-excursion
+                              (if pt-pos
+                                  (goto-char pt-pos)
+                                (goto-char (point-min))
+                                (forward-line (1- pt-line)))
+                              (move-to-column pt-col)
+                              (set-window-point w (point))))))))
+                  wins))
+        (setq hitl-plan-ui--last-active-id follow-id))
       (hitl-plan-ui--update-directory))))
 
 ;;; Entry Points
@@ -736,60 +766,147 @@ DOMAIN restrict both the picker and the lookup of PLAN-ID."
             (cons step-id hitl-plan-ui--open-decisions)))
     (hitl-plan-ui--render (hitl-plan-ui--plan))))
 
-(defun hitl-plan-ui-set-decision-policy (plan step policy)
-  "Set POLICY on decision STEP of PLAN; answer and resume a waiting step."
-  (unless (memq (hitl-plan-step-status step) '(pending waiting))
-    (user-error "Only pending or waiting decisions can be edited"))
-  (if (and (eq (hitl-plan-step-status step) 'waiting)
-           (eq (car-safe policy) 'set)
-           (not (hitl-plan-restricted-p)))
-      (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)
-    (hitl-plan-decide-check-policy plan step policy))
-  (setf (hitl-plan-step-meta step)
-        (plist-put (hitl-plan-step-meta step) :policy policy))
-  (let ((result (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)))
-    (if (and (eq (hitl-plan-step-status step) 'waiting)
-             (plist-member result :value))
-        (progn
-          (hitl-plan-resolve-step plan (hitl-plan-step-id step)
-                                  (plist-get result :value))
-          (if (hitl-plan-async-plan-p plan)
-              (hitl-plan-execute-async plan)
-            (hitl-plan-execute plan)))
-      (hitl-plan-save plan)))
-  (hitl-plan-ui-refresh-plan plan))
+(defun hitl-plan-ui--option-label (step value)
+  "Return the display label for VALUE in decision STEP, or formatted VALUE."
+  (or (cdr (assoc value (plist-get (hitl-plan-step-target step) :options)))
+      (format "%S" value)))
 
-(defun hitl-plan-ui-set-decision-policies (policy)
+(defun hitl-plan-ui--common-decision-options (steps)
+  "Return option alist shared by every decision step in STEPS, or nil."
+  (when steps
+    (let ((first (plist-get (hitl-plan-step-target (car steps)) :options))
+          (rest (cdr steps)))
+      (seq-filter
+       (lambda (opt)
+         (seq-every-p
+          (lambda (step)
+            (assoc (car opt)
+                   (plist-get (hitl-plan-step-target step) :options)))
+          rest))
+       first))))
+
+(defun hitl-plan-ui--read-decision-policy (steps)
+  "Interactively choose a decision policy for unfinished decision STEPS."
+  (unless steps
+    (user-error "No unfinished decisions in this plan"))
+  (let* ((common (hitl-plan-ui--common-decision-options steps))
+         (choices (append
+                   '(("assume-default" . assume-default)
+                     ("must-stop" . must-stop))
+                   (if common
+                       (mapcar (lambda (opt)
+                                 (cons (format "set: %s"
+                                               (hitl-plan-ui-clean-string
+                                                (cdr opt) 60))
+                                       (cons 'set (car opt))))
+                               common)
+                     '(("set" . __read__)))))
+         (picked (completing-read "Decision policy: "
+                                  (mapcar #'car choices) nil t))
+         (val (cdr (assoc picked choices))))
+    (if (eq val '__read__)
+        (cons 'set (read (read-string "Preset value (Lisp data): ")))
+      val)))
+
+(defun hitl-plan-ui-set-decision-policy (plan step policy)
+  "Set POLICY on decision STEP of PLAN; answer and resume a waiting step.
+For risky decisions, an explicit `(set . VALUE)' from an unrestricted
+human records a human answer while keeping policy `must-stop'."
+  (let ((status (hitl-plan-step-status step))
+        (risky (plist-get (hitl-plan-step-target step) :risky))
+        (set-p (eq (car-safe policy) 'set)))
+    (unless (memq status '(pending waiting ready))
+      (user-error "Only pending, waiting, or ready decisions can be edited"))
+    (cond
+     ((and risky set-p (not (hitl-plan-restricted-p)))
+      (hitl-plan-decide-answer-step plan step (cdr policy))
+      (when (eq status 'waiting)
+        (if (hitl-plan-async-plan-p plan)
+            (hitl-plan-execute-async plan)
+          (hitl-plan-execute plan))))
+     (t
+      (if (and (eq status 'waiting) set-p (not (hitl-plan-restricted-p)))
+          (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)
+        (hitl-plan-decide-check-policy plan step policy))
+      (setf (hitl-plan-step-meta step)
+            (plist-put (hitl-plan-step-meta step) :policy policy))
+      (let ((result (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)))
+        (if (and (eq status 'waiting) (plist-member result :value))
+            (progn
+              (hitl-plan-resolve-step plan (hitl-plan-step-id step)
+                                      (plist-get result :value))
+              (if (hitl-plan-async-plan-p plan)
+                  (hitl-plan-execute-async plan)
+                (hitl-plan-execute plan)))
+          (when (and (eq status 'ready) (not set-p))
+            (setf (hitl-plan-step-status step) 'pending
+                  (hitl-plan-step-response step) nil))
+          (hitl-plan-save plan)))))
+    (hitl-plan-ui-refresh-plan plan)))
+
+(defun hitl-plan-ui-set-decision-policies (policy &optional confirm)
   "Set POLICY on unfinished decisions, validating all before changing any.
-Resolve waiting decisions when POLICY supplies a value, then resume once."
+For risky decisions, an explicit `(set . VALUE)' from an unrestricted
+human records human answers while keeping policy `must-stop'.  When
+CONFIRM is non-nil, confirm once before answering risky decisions in
+bulk.  Resolve waiting decisions when POLICY supplies a value, then
+resume once."
   (interactive
-   (list (let ((choice (completing-read "Decision policy: "
-                                       '("assume-default" "must-stop" "set") nil t)))
-           (if (equal choice "set")
-               (cons 'set (read (read-string "Preset value (Lisp data): ")))
-             (intern choice)))))
+   (let* ((plan (hitl-plan-ui--plan))
+          (steps (seq-filter
+                  (lambda (step)
+                    (and (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
+                         (memq (hitl-plan-step-status step)
+                               '(pending waiting ready))))
+                  (hitl-plan-steps plan))))
+     (list (hitl-plan-ui--read-decision-policy steps) t)))
   (let* ((plan (hitl-plan-ui--plan))
          (steps (seq-filter
                  (lambda (step)
                    (and (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
-                        (memq (hitl-plan-step-status step) '(pending waiting))))
+                        (memq (hitl-plan-step-status step)
+                              '(pending waiting ready))))
                  (hitl-plan-steps plan)))
+         (set-p (eq (car-safe policy) 'set))
+         (human-set-p (and set-p (not (hitl-plan-restricted-p))))
+         (risky-steps (seq-filter
+                       (lambda (step)
+                         (plist-get (hitl-plan-step-target step) :risky))
+                       steps))
          (answered nil))
     (dolist (step steps)
-      (if (and (eq (hitl-plan-step-status step) 'waiting)
-               (eq (car-safe policy) 'set)
-               (not (hitl-plan-restricted-p)))
-          (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)
-        (hitl-plan-decide-check-policy plan step policy)))
+      (let ((status (hitl-plan-step-status step))
+            (risky (plist-get (hitl-plan-step-target step) :risky)))
+        (if (and human-set-p (or (eq status 'waiting) risky))
+            (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)
+          (hitl-plan-decide-check-policy plan step policy))))
+    (when (and confirm human-set-p risky-steps
+               (not (yes-or-no-p
+                     (format "Apply %S to %d risky decision(s)? "
+                             (hitl-plan-ui--option-label (car risky-steps)
+                                                         (cdr policy))
+                             (length risky-steps)))))
+      (user-error "Aborted"))
     (dolist (step steps)
-      (setf (hitl-plan-step-meta step)
-            (plist-put (hitl-plan-step-meta step) :policy policy))
-      (when (eq (hitl-plan-step-status step) 'waiting)
-        (let ((result (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)))
-          (when (plist-member result :value)
-            (hitl-plan-resolve-step plan (hitl-plan-step-id step)
-                                    (plist-get result :value))
-            (setq answered t)))))
+      (let ((status (hitl-plan-step-status step))
+            (risky (plist-get (hitl-plan-step-target step) :risky)))
+        (if (and risky human-set-p)
+            (progn
+              (hitl-plan-decide-answer-step plan step (cdr policy))
+              (when (eq status 'waiting)
+                (setq answered t)))
+          (setf (hitl-plan-step-meta step)
+                (plist-put (hitl-plan-step-meta step) :policy policy))
+          (if (eq status 'waiting)
+              (let ((result (hitl-plan-decide-resolve
+                             (hitl-plan-step-target step) policy)))
+                (when (plist-member result :value)
+                  (hitl-plan-resolve-step plan (hitl-plan-step-id step)
+                                          (plist-get result :value))
+                  (setq answered t)))
+            (when (and (eq status 'ready) (not set-p))
+              (setf (hitl-plan-step-status step) 'pending
+                    (hitl-plan-step-response step) nil))))))
     (hitl-plan-save plan)
     (when answered
       (if (hitl-plan-async-plan-p plan)
@@ -1045,7 +1162,9 @@ prompted for (set them beforehand with \\[hitl-plan-ui-edit-note])."
     (hitl-plan-ui--reopen-if-pending plan)
     (hitl-plan-save plan)
     (hitl-plan-ui--render plan)
-    (forward-line 1)))
+    (unless (and hitl-plan-ui-follow
+                 (not (eq (hitl-plan-step-status step) 'pending)))
+      (forward-line 1))))
 
 (defun hitl-plan-ui--set-all-selection (selected)
   "Set all pending or skipped steps to SELECTED and save the plan."
