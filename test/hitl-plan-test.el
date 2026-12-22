@@ -105,6 +105,8 @@
         (should (equal (plist-get sum :status) "draft"))
         (should (equal (plist-get sum :domain) "file-target"))
         (should (= 1 (plist-get (plist-get sum :counts) :pending)))
+        (should-not (plist-member sum :ops)))
+      (let ((sum (hitl-plan-summary p1 nil t)))
         (should (equal (plist-get (aref (plist-get sum :ops) 0) :description) "desc-a")))
       (should-error (hitl-plan-execute p2) :type 'user-error))))
 

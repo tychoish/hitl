@@ -64,6 +64,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'logx)
 (require 'map)
 (require 'seq)
 (require 'subr-x)
@@ -123,6 +124,18 @@ plans created over MCP (see `hitl-plan-origin-mcp-p').  Otherwise such plans
 are only reviewed by the user, who executes them in the review buffer
 \(after an explicit confirmation) or by queueing them interactively."
   :type 'boolean
+  :group 'hitl-plan)
+
+(defcustom hitl-plan-status-include-ops nil
+  "When non-nil, include the `:ops' array in `hitl-plan-summary' output."
+  :type 'boolean
+  :group 'hitl-plan)
+
+(defcustom hitl-plan-notify-functions nil
+  "Hook functions run when a plan reaches a terminal or blocked state.
+Each function is called with (PLAN STATE &optional STEP), where STATE is
+`complete', `failed', `blocked', or `paused'."
+  :type 'hook
   :group 'hitl-plan)
 
 (defvar hitl-plan-restricted nil
@@ -1177,17 +1190,41 @@ target's :directory or the parent directory of its :file."
                 (hitl-plan-steps plan))
       (user-error "Unknown step %S in plan %s" step-id (hitl-plan-id plan))))
 
-(defun hitl-plan--record-event (plan step event &optional phase)
-  "Append an EVENT snapshot for PHASE to ordered PLAN's STEP history."
+(defun hitl-plan--record-event (plan step event &optional phase answerer)
+  "Append an EVENT snapshot for PHASE to ordered PLAN's STEP history.
+Optional ANSWERER records who supplied a resolution."
   (when (eq (hitl-plan-execution plan) 'steps)
-    (setf (hitl-plan-step-history step)
-          (append (hitl-plan-step-history step)
-                  (list (list :event event :time (hitl-plan--now) :phase phase
-                              :request (hitl-plan--check-data
-                                        (hitl-plan-step-request step))
-                              :response (hitl-plan--check-data
-                                         (hitl-plan-step-response step))
-                              :message (hitl-plan-step-message step)))))))
+    (let ((entry (list :event event :time (hitl-plan--now) :phase phase
+                       :request (hitl-plan--check-data
+                                 (hitl-plan-step-request step))
+                       :response (hitl-plan--check-data
+                                  (hitl-plan-step-response step))
+                       :message (hitl-plan-step-message step))))
+      (when answerer
+        (setq entry (plist-put entry :answerer (format "%s" answerer))))
+      (setf (hitl-plan-step-history step)
+            (append (hitl-plan-step-history step) (list entry))))))
+
+(defun hitl-plan--notify (plan state &optional step)
+  "Emit a notification for PLAN entering STATE (optionally at STEP).
+Runs `hitl-plan-notify-functions' safely and logs via `logx-info'."
+  (let ((msg (format "hitl plan %s: %s%s"
+                     (hitl-plan-id plan) state
+                     (if step
+                         (format " (step %s: %s)"
+                                 (hitl-plan-step-id step)
+                                 (or (hitl-plan-step-message step)
+                                     (hitl-plan-step-status step)))
+                       ""))))
+    (logx-info :cat 'hitl-plan :msg msg)
+    (dolist (fn hitl-plan-notify-functions)
+      (condition-case err
+          (funcall fn plan state step)
+        (error
+         (logx-error :cat 'hitl-plan
+                     :msg (format "notify hook error for %s: %s"
+                                  (hitl-plan-id plan)
+                                  (error-message-string err))))))))
 
 (defun hitl-plan--save-transition (plan)
   "Save PLAN unless its executing handler will save the transition.
@@ -1224,11 +1261,18 @@ again after restarting Emacs; no executable code is saved in the plan."
   (hitl-plan--check-data request)
   (signal 'hitl-plan-suspension (list request)))
 
-(defun hitl-plan-resolve-step (plan step-id response)
+(defun hitl-plan-resolve-step (plan step-id response &optional answerer)
   "Record RESPONSE for waiting STEP-ID of ordered PLAN and save PLAN.
 The step becomes `ready'.  No handler or subsequent work is executed.
-A nil RESPONSE is a valid answer; resolving a step twice is an error."
-  (let ((step (hitl-plan--flow-step plan step-id)))
+A nil RESPONSE is a valid answer; resolving a step twice is an error.
+Optional ANSWERER records who supplied the answer (defaults to
+`user-login-name' or `mcp' when restricted)."
+  (let ((step (hitl-plan--flow-step plan step-id))
+        (who (format "%s" (or answerer
+                              (if (hitl-plan-restricted-p)
+                                  "mcp"
+                                (or user-login-name "user")))))
+        (now (hitl-plan--now)))
     (unless (eq (hitl-plan-step-status step) 'waiting)
       (user-error "Step %s is not waiting" step-id))
     (hitl-plan--check-data response)
@@ -1238,8 +1282,12 @@ A nil RESPONSE is a valid answer; resolving a step twice is an error."
         (user-error "Decision answers require human interaction"))
       (hitl-plan-decide-resolve (hitl-plan-step-target step) (cons 'set response)))
     (setf (hitl-plan-step-response step) response
-          (hitl-plan-step-status step) 'ready)
-    (hitl-plan--record-event plan step 'resolved)
+          (hitl-plan-step-status step) 'ready
+          (hitl-plan-step-meta step)
+          (thread-first (copy-sequence (hitl-plan-step-meta step))
+                        (plist-put :answered-by who)
+                        (plist-put :answered-at now)))
+    (hitl-plan--record-event plan step 'resolved nil who)
     (hitl-plan--save-transition plan)))
 
 (defun hitl-plan-insert-steps (plan before steps)
@@ -1711,6 +1759,14 @@ not supported, since it could bypass a gate.  Domain drivers are unused."
                 'paused
               'complete))
       (hitl-plan-save plan))
+    (unless (eq (hitl-plan-status plan) 'discarded)
+      (let* ((blocker (seq-find (lambda (s) (memq (hitl-plan-step-status s) '(waiting failed)))
+                                (hitl-plan-steps plan)))
+             (state (cond ((eq (hitl-plan-status plan) 'complete) 'complete)
+                          ((and blocker (eq (hitl-plan-step-status blocker) 'waiting)) 'blocked)
+                          ((and blocker (eq (hitl-plan-step-status blocker) 'failed)) 'failed)
+                          (t 'paused))))
+        (hitl-plan--notify plan state blocker)))
     plan))
 
 (defun hitl-plan-execute-one (plan)
@@ -1869,7 +1925,14 @@ continues where this one stopped."
                 'paused
               'complete))
       (hitl-plan--async-save-stats session)
-      (hitl-plan-save plan))
+      (hitl-plan-save plan)
+      (let* ((blocker (seq-find (lambda (s) (memq (hitl-plan-step-status s) '(waiting failed)))
+                                (hitl-plan-steps plan)))
+             (state (cond ((eq (hitl-plan-status plan) 'complete) 'complete)
+                          ((and blocker (eq (hitl-plan-step-status blocker) 'waiting)) 'blocked)
+                          ((and blocker (eq (hitl-plan-step-status blocker) 'failed)) 'failed)
+                          (t 'paused))))
+        (hitl-plan--notify plan state blocker)))
     (hitl-plan--refresh-ui-safe plan)
     (when-let* ((cb (hitl-plan--async-session-on-finish session)))
       (funcall cb plan))))
@@ -2180,56 +2243,90 @@ for example a domain-chosen terminal status, is counted here, sorted by name."
             (push (cons st 1) alist)))))
     (sort alist (lambda (a b) (string< (format "%s" (car a)) (format "%s" (car b)))))))
 
-(defun hitl-plan-summary (plan)
+(defun hitl-plan--step-summary (dom-name fmt step)
+  "Return a JSON-ready plist summarizing STEP for DOM-NAME using FMT."
+  (let* ((tgt (hitl-plan-step-target step))
+         (cols (and fmt (ignore-errors (funcall fmt tgt))))
+         (op (hitl-plan-step-op step))
+         (meta (hitl-plan-step-meta step))
+         (entry (list :id (hitl-plan-step-id step)
+                      :op (if op (symbol-name (hitl-plan-op-name op)) :null)
+                      :args (vconcat (and op (hitl-plan-op-args op)))
+                      :file (or (plist-get tgt :file) (car cols) :null)
+                      :label (or (cdr cols) :null)
+                      :status (symbol-name (hitl-plan-step-status step))
+                      :message (or (hitl-plan-step-message step) :null)
+                      :note (or (hitl-plan-step-note step) :null))))
+    (when (and op (eq (hitl-plan-op-name op) 'decide))
+      (setq entry (append entry
+                          (list :risky (if (plist-get tgt :risky) t :json-false)
+                                :response (or (hitl-plan-step-response step) :null)
+                                :answered_by (or (plist-get meta :answered-by) :null)
+                                :answered_at (or (plist-get meta :answered-at) :null)))))
+    (ignore dom-name)
+    entry))
+
+(defun hitl-plan-summary (plan &optional summary include-ops)
   "Return PLAN as a JSON-ready plist.
 :counts has :total plus one key per common status (:pending :done :failed
 :missing :skipped), and :other, a plist mapping each remaining status
-present (as a keyword) to its count, so the counts always sum to :total."
+present (as a keyword) to its count, so the counts always sum to :total.
+When SUMMARY is non-nil, omit `:description', `:ops', and full `:steps',
+returning only counts plus `:active', `:failed', and `:waiting' steps.
+Include `:ops' in full mode when INCLUDE-OPS or
+`hitl-plan-status-include-ops' is non-nil."
   (let* ((dom-name (hitl-plan-domain plan))
          (domain (hitl-plan-get-domain dom-name))
          (fmt (and domain (hitl-plan-domain-format-target domain)))
          (steps (hitl-plan-steps plan))
          (count (lambda (st) (seq-count (lambda (s) (eq (hitl-plan-step-status s) st))
-                                        steps))))
-    (list :plan_id (hitl-plan-id plan)
-          :domain (symbol-name dom-name)
-          :execution (symbol-name (hitl-plan-execution plan))
-          :description (or (hitl-plan-description plan) :null)
-          :created (or (hitl-plan-created plan) :null)
-          :updated (or (hitl-plan-updated plan) :null)
-          :status (symbol-name (hitl-plan-status plan))
-          :log_notes (symbol-name (or (hitl-plan-log-notes plan) 'ignore))
-          :note (or (hitl-plan-note plan) :null)
-          :counts (list :total (length steps)
-                        :pending (funcall count 'pending)
-                        :done (funcall count 'done)
-                        :failed (funcall count 'failed)
-                        :missing (funcall count 'missing)
-                        :skipped (funcall count 'skipped)
-                        :other (mapcan (lambda (c)
-                                         (list (intern (format ":%s" (car c))) (cdr c)))
-                                       (hitl-plan-other-counts plan)))
-          :ops (vconcat
-                (mapcar (lambda (op)
-                          (list :name (symbol-name (hitl-plan-op-name op))
-                                :args (vconcat (hitl-plan-op-args op))
-                                :description (hitl-plan-describe-op dom-name op)))
-                        (hitl-plan-ops plan)))
-          :steps (vconcat
-                  (mapcar
-                   (lambda (step)
-                     (let* ((tgt (hitl-plan-step-target step))
-                            (cols (and fmt (ignore-errors (funcall fmt tgt))))
-                            (op (hitl-plan-step-op step)))
-                       (list :id (hitl-plan-step-id step)
-                             :op (if op (symbol-name (hitl-plan-op-name op)) :null)
-                             :args (vconcat (and op (hitl-plan-op-args op)))
-                             :file (or (plist-get tgt :file) (car cols) :null)
-                             :label (or (cdr cols) :null)
-                             :status (symbol-name (hitl-plan-step-status step))
-                             :message (or (hitl-plan-step-message step) :null)
-                             :note (or (hitl-plan-step-note step) :null))))
-                   steps)))))
+                                        steps)))
+         (counts (list :total (length steps)
+                       :pending (funcall count 'pending)
+                       :done (funcall count 'done)
+                       :failed (funcall count 'failed)
+                       :missing (funcall count 'missing)
+                       :skipped (funcall count 'skipped)
+                       :other (mapcan (lambda (c)
+                                        (list (intern (format ":%s" (car c))) (cdr c)))
+                                      (hitl-plan-other-counts plan)))))
+    (if summary
+        (let ((subset (lambda (st)
+                        (vconcat
+                         (mapcar (lambda (s) (hitl-plan--step-summary dom-name fmt s))
+                                 (seq-filter (lambda (s) (eq (hitl-plan-step-status s) st))
+                                             steps))))))
+          (list :plan_id (hitl-plan-id plan)
+                :domain (symbol-name dom-name)
+                :execution (symbol-name (hitl-plan-execution plan))
+                :status (symbol-name (hitl-plan-status plan))
+                :updated (or (hitl-plan-updated plan) :null)
+                :counts counts
+                :active (funcall subset 'active)
+                :failed (funcall subset 'failed)
+                :waiting (funcall subset 'waiting)))
+      (let ((out (list :plan_id (hitl-plan-id plan)
+                       :domain (symbol-name dom-name)
+                       :execution (symbol-name (hitl-plan-execution plan))
+                       :description (or (hitl-plan-description plan) :null)
+                       :created (or (hitl-plan-created plan) :null)
+                       :updated (or (hitl-plan-updated plan) :null)
+                       :status (symbol-name (hitl-plan-status plan))
+                       :log_notes (symbol-name (or (hitl-plan-log-notes plan) 'ignore))
+                       :note (or (hitl-plan-note plan) :null)
+                       :counts counts)))
+        (when (or include-ops hitl-plan-status-include-ops)
+          (setq out (append out
+                            (list :ops (vconcat
+                                        (mapcar (lambda (op)
+                                                  (list :name (symbol-name (hitl-plan-op-name op))
+                                                        :args (vconcat (hitl-plan-op-args op))
+                                                        :description (hitl-plan-describe-op dom-name op)))
+                                                (hitl-plan-ops plan)))))))
+        (append out
+                (list :steps (vconcat
+                              (mapcar (lambda (s) (hitl-plan--step-summary dom-name fmt s))
+                                      steps))))))))
 
 (provide 'hitl-plan)
 ;;; hitl-plan.el ends here

@@ -74,6 +74,16 @@ By default the plan buffer never moves point or scrolls on refresh."
   :type 'boolean
   :group 'hitl-plan)
 
+(defcustom hitl-plan-ui-show-operations nil
+  "When non-nil, show the Operations list section in review buffers."
+  :type 'boolean
+  :group 'hitl-plan)
+
+(defcustom hitl-plan-ui-max-description-lines 40
+  "Maximum number of lines rendered for a multi-line plan description."
+  :type 'natnum
+  :group 'hitl-plan)
+
 (defun hitl-plan-ui-toggle-follow ()
   "Toggle `hitl-plan-ui-follow'."
   (interactive)
@@ -185,16 +195,40 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
   (seq-count (lambda (s) (eq (hitl-plan-step-status s) status))
              (hitl-plan-steps plan)))
 
+(defun hitl-plan-ui--insert-description (desc)
+  "Insert DESC safely, rendering newlines as indented continuation lines.
+Every line is passed through `hitl-plan-ui-clean-string' and indented past
+column 0 so untrusted text cannot spoof review-buffer headers."
+  (let* ((lines (split-string (format "%s" desc) "\r?\n"))
+         (max-lines (max 1 hitl-plan-ui-max-description-lines))
+         (shown (seq-take lines max-lines))
+         (truncated (> (length lines) max-lines))
+         (indent (make-string (length "Description: ") ?\s)))
+    (insert "Description: " (hitl-plan-ui-clean-string (car shown)) "\n")
+    (dolist (line (cdr shown))
+      (insert indent (hitl-plan-ui-clean-string line) "\n"))
+    (when truncated
+      (insert indent "…\n"))))
+
 (defun hitl-plan-ui--format-target (plan step)
   "Return (FILE . LABEL) strings for STEP of PLAN."
   (let* ((domain (hitl-plan-get-domain (hitl-plan-domain plan)))
          (fmt (and domain (hitl-plan-domain-format-target domain)))
          (target (hitl-plan-step-target step))
+         (meta (hitl-plan-step-meta step))
          (cols (if (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
-                   (cons "" (format "decide: %s [%S > %S]%s"
+                   (cons "" (format "decide: %s [%S > %S]%s%s"
                                     (or (plist-get target :id) "decision")
                                     (plist-get target :default)
                                     (hitl-plan-decide-policy step)
+                                    (if (and (eq (hitl-plan-step-status step) 'done)
+                                             (plist-get meta :answered-by))
+                                        (format " (answered by %s%s)"
+                                                (plist-get meta :answered-by)
+                                                (if-let* ((at (plist-get meta :answered-at)))
+                                                    (concat " @ " at)
+                                                  ""))
+                                      "")
                                     (if (eq (hitl-plan-step-status step) 'waiting)
                                         (concat " " (plist-get target :prompt))
                                       "")))
@@ -410,7 +444,7 @@ step finishes, lands on the first actionable step instead of a done one."
                         'face 'hitl-plan-ui-title-face)
             "\n")
     (when-let* ((d (hitl-plan-description plan)))
-      (insert (format "Description: %s\n" (hitl-plan-ui-clean-string d))))
+      (hitl-plan-ui--insert-description d))
     (insert (format "Domain:      %s\n" (hitl-plan-ui-clean-string dom-name 80)))
     (insert (format "Created:     %s\n" (hitl-plan-ui-clean-string (or (hitl-plan-created plan) "-") 40)))
     (insert (format "Updated:     %s\n" (hitl-plan-ui-clean-string (or (hitl-plan-updated plan) "-") 40)))
@@ -453,7 +487,8 @@ step finishes, lands on the first actionable step instead of a done one."
                           (hitl-plan-ui-clean-string (cdr item)))))
          ((stringp item)
           (insert (hitl-plan-ui-clean-string item) "\n")))))
-    (when (and ops
+    (when (and hitl-plan-ui-show-operations
+               ops
                (or (not multi)
                    (seq-some
                 (lambda (op)

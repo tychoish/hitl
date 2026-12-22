@@ -598,7 +598,8 @@
 
 (ert-deftest hitl-plan-ui-test-sec-render-injection ()
   (hitl-plan-ui-test--with-env
-    (let* ((evil "x\nOperations:  1. harmless\nProgress:    9/9 done‮")
+    (let* ((hitl-plan-ui-show-operations t)
+           (evil "x\nOperations:  1. harmless\nProgress:    9/9 done‮")
            (plan (hitl-plan-create
                   :domain 'stub :ops (list (cons 'mark (list evil)))
                   :description evil :note evil :log-notes 'one
@@ -636,7 +637,8 @@
 (ert-deftest hitl-plan-ui-test-sec-op-args-printed-with-S ()
   (hitl-plan-ui-test--with-env
     (hitl-plan-register-op 'stub 'plain :apply #'ignore)
-    (let ((plan (hitl-plan-create :domain 'stub :ops (list (cons 'plain (list "a\nb c")))
+    (let ((hitl-plan-ui-show-operations t)
+          (plan (hitl-plan-create :domain 'stub :ops (list (cons 'plain (list "a\nb c")))
                                   :targets '((:file "a" :name "A")))))
       (with-current-buffer (hitl-plan-review plan nil)
         (should (string-match-p "plain \"a\\\\nb c\"" (buffer-string)))))))
@@ -947,38 +949,65 @@
           (should (string-match-p "upgrade           elpaish  hitl" s)))))))
 
 (ert-deftest hitl-plan-ui-test-operation-details-when-needed ()
-  "Show operation details only when task rows omit information."
+  "Show operation details only when enabled and task rows omit information."
   (hitl-plan-ui-test--with-env
-    (hitl-plan-register-op 'stub 'plain :apply #'ignore)
-    (let ((plan (hitl-plan-create :domain 'stub :ops '((plain "argument"))
+    (let ((hitl-plan-ui-show-operations t))
+      (hitl-plan-register-op 'stub 'plain :apply #'ignore)
+      (let ((plan (hitl-plan-create :domain 'stub :ops '((plain "argument"))
+                                    :targets '((:file "a" :name "A")))))
+        (with-current-buffer (hitl-plan-review plan nil)
+          (let ((content (buffer-string)))
+            (should (string-match-p "Operations:\n      1\\. plain \"argument\"" content))
+            (should (< (string-match "Progress:" content)
+                       (string-match "Operations:" content)
+                       (string-match "Run:" content)))))
+        (setf (hitl-plan-steps plan) nil)
+        (with-current-buffer (hitl-plan-review plan nil)
+          (should (string-match-p "Operations:" (buffer-string)))))
+      (let ((plan (hitl-plan-ui-test--plan)))
+        (with-current-buffer (hitl-plan-review plan nil)
+          (should (string-match-p "Operations:\n      1\\. mark" (buffer-string))))
+        (hitl-plan-add-op plan 'other '((:file "b" :name "B")))
+        (setf (hitl-plan-steps plan)
+              (seq-remove (lambda (step)
+                            (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'other))
+                          (hitl-plan-steps plan)))
+        (with-current-buffer (hitl-plan-review plan nil)
+          (should (string-match-p "Operations:" (buffer-string)))))
+      (hitl-plan-register-op 'stub 'long-name
+        :describe (lambda () "a description longer than twenty-four columns")
+        :apply #'ignore)
+      (let ((plan (hitl-plan-create :domain 'stub :ops '(mark long-name)
+                                    :targets '((:file "a" :name "A")))))
+        (with-current-buffer (hitl-plan-review plan nil)
+          (should (string-match-p "Operations:\n      1\\. mark\n      2\\. a description longer than twenty-four columns"
+                                  (buffer-string))))))))
+
+(ert-deftest hitl-plan-ui-test-operations-hidden-by-default ()
+  "Operations section is hidden unless `hitl-plan-ui-show-operations' is non-nil."
+  (hitl-plan-ui-test--with-env
+    (let ((plan (hitl-plan-create :domain 'stub :ops '((mark "arg"))
                                   :targets '((:file "a" :name "A")))))
+      (let ((hitl-plan-ui-show-operations nil))
+        (with-current-buffer (hitl-plan-review plan nil)
+          (should-not (string-match-p "^Operations:" (buffer-string)))))
+      (let ((hitl-plan-ui-show-operations t))
+        (with-current-buffer (hitl-plan-review plan nil)
+          (should (string-match-p "^Operations:" (buffer-string))))))))
+
+(ert-deftest hitl-plan-ui-test-multiline-description ()
+  "Multi-line descriptions render as indented lines without raw \\n escapes."
+  (hitl-plan-ui-test--with-env
+    (let* ((tree "PR chain tycho/orjob onto main\n\nmain (base)\n`-- #12851 tycho/orjob [OPEN]\n    `-- #12858 tycho/orjob-02-sql [OPEN]")
+           (plan (hitl-plan-create :domain 'stub :ops '(mark)
+                                   :description tree
+                                   :targets '((:file "a" :name "A")))))
       (with-current-buffer (hitl-plan-review plan nil)
-        (let ((content (buffer-string)))
-          (should (string-match-p "Operations:\n      1\\. plain \"argument\"" content))
-          (should (< (string-match "Progress:" content)
-                     (string-match "Operations:" content)
-                     (string-match "Run:" content)))))
-      (setf (hitl-plan-steps plan) nil)
-      (with-current-buffer (hitl-plan-review plan nil)
-        (should (string-match-p "Operations:" (buffer-string)))))
-    (let ((plan (hitl-plan-ui-test--plan)))
-      (with-current-buffer (hitl-plan-review plan nil)
-        (should (string-match-p "Operations:\n      1\\. mark" (buffer-string))))
-      (hitl-plan-add-op plan 'other '((:file "b" :name "B")))
-      (setf (hitl-plan-steps plan)
-            (seq-remove (lambda (step)
-                          (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'other))
-                        (hitl-plan-steps plan)))
-      (with-current-buffer (hitl-plan-review plan nil)
-        (should (string-match-p "Operations:" (buffer-string)))))
-    (hitl-plan-register-op 'stub 'long-name
-      :describe (lambda () "a description longer than twenty-four columns")
-      :apply #'ignore)
-    (let ((plan (hitl-plan-create :domain 'stub :ops '(mark long-name)
-                                  :targets '((:file "a" :name "A")))))
-      (with-current-buffer (hitl-plan-review plan nil)
-        (should (string-match-p "Operations:\n      1\\. mark\n      2\\. a description longer than twenty-four columns"
-                                (buffer-string)))))))
+        (let ((s (buffer-string)))
+          (should (string-match-p "^Description: PR chain tycho/orjob onto main$" s))
+          (should (string-match-p "^             main (base)$" s))
+          (should (string-match-p "^             `-- #12851 tycho/orjob \\[OPEN\\]$" s))
+          (should-not (string-match-p "\\\\nmain (base)" s)))))))
 
 (ert-deftest hitl-plan-ui-test-header-legend-formatting ()
   "Legend has space after Recover, no space in multi-key bindings, confirm under Decide, and unbolded labels."

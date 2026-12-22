@@ -654,5 +654,35 @@
       (should (equal "unpushed commits" (plist-get (aref steps 1) :message)))
       (should (equal counts (plist-get status-res :counts))))))
 
+(ert-deftest hitl-plan-mcp-test/status-summary-and-ops-toggle ()
+  "plan_status defaults to compact summary mode and omits :ops by default."
+  (hitl-plan-mcp-test--with-env
+    (let* ((targets (vconcat (mapcar (lambda (i)
+                                       (list :file (format "f%d.org" i)
+                                             :name (format "Item %d" i)))
+                                     (number-sequence 1 18))))
+           (created (hitl-plan-mcp-create
+                     :domain "stub" :targets targets
+                     :description "line1\nline2\nline3\nline4"
+                     :ops [(:op "mark" :args (:tag "x"))]
+                     :show :json-false))
+           (id (plist-get created :plan_id))
+           (plan (hitl-plan-get id)))
+      (setf (hitl-plan-step-status (nth 2 (hitl-plan-steps plan))) 'failed
+            (hitl-plan-step-message (nth 2 (hitl-plan-steps plan))) "boom")
+      (hitl-plan-save plan)
+      (let* ((short (hitl-plan-mcp-status :plan_id id))
+             (full (hitl-plan-mcp-status :plan_id id :summary :json-false))
+             (with-ops (hitl-plan-mcp-status :plan_id id :summary :json-false :include_ops t)))
+        (should-not (plist-member short :steps))
+        (should-not (plist-member short :ops))
+        (should (= 1 (length (plist-get short :failed))))
+        (should (equal "boom" (plist-get (aref (plist-get short :failed) 0) :message)))
+        (should (= 18 (length (plist-get full :steps))))
+        (should-not (plist-member full :ops))
+        (should (= 1 (length (plist-get with-ops :ops))))
+        (should (< (length (prin1-to-string short))
+                   (length (prin1-to-string full))))))))
+
 (provide 'hitl-plan-mcp-test)
 ;;; hitl-plan-mcp-test.el ends here

@@ -240,5 +240,57 @@
       (hitl-plan-ui-set-decision-policies 'assume-default)
       (should (eq (hitl-plan-status plan) 'complete)))))
 
+(ert-deftest hitl-plan-decide-risky-always-blocks ()
+  "Risky decisions always pause and reject non-must-stop policies even when unrestricted."
+  (hitl-plan-decide-test--with-plan
+    (let* ((risky-plan (hitl-plan-create
+                        :domain 'decision-test :execution 'steps :ops '(decide)
+                        :targets '((:id push :prompt "Push?"
+                                        :options ((no . "No") (yes . "Yes"))
+                                        :default no :risky t))))
+           (risky-step (car (hitl-plan-steps risky-plan)))
+           (hitl-plan-agent-may-apply t))
+      (should (eq (hitl-plan-decide-policy risky-step) 'must-stop))
+      (should-error (hitl-plan-decide-check-policy risky-plan risky-step 'assume-default)
+                    :type 'user-error)
+      (should-error (hitl-plan-decide-check-policy risky-plan risky-step '(set . yes))
+                    :type 'user-error)
+      (hitl-plan-execute risky-plan)
+      (should (eq (hitl-plan-step-status risky-step) 'waiting))
+      (should (eq (hitl-plan-status risky-plan) 'paused))
+      (hitl-plan-resolve-step risky-plan (hitl-plan-step-id risky-step) 'yes "alice")
+      (let ((s (aref (plist-get (hitl-plan-summary risky-plan) :steps) 0)))
+        (should (equal (plist-get s :answered_by) "alice"))
+        (should (stringp (plist-get s :answered_at))))
+      (hitl-plan-execute risky-plan)
+      (should (eq (hitl-plan-step-status risky-step) 'done))
+      (should (eq (hitl-plan-step-response risky-step) 'yes)))
+    ;; Even a tampered non-MCP risky step with :policy assume-default refuses to run.
+    (setf (hitl-plan-step-target step)
+          (plist-put (hitl-plan-step-target step) :risky t))
+    (hitl-plan-execute plan)
+    (should (eq (hitl-plan-step-status step) 'failed))))
+
+(ert-deftest hitl-plan-decide-notify-on-blocked-and-complete ()
+  "Notify hook runs when a plan blocks on a gate and when it completes."
+  (hitl-plan-decide-test--with-plan
+    (let* ((events nil)
+           (hitl-plan-notify-functions
+            (list (lambda (p state &optional st)
+                    (push (list (hitl-plan-id p) state (and st (hitl-plan-step-id st)))
+                          events))))
+           (risky-plan (hitl-plan-create
+                        :domain 'decision-test :execution 'steps :ops '(decide)
+                        :targets '((:id push :prompt "Push?"
+                                        :options ((no . "No") (yes . "Yes"))
+                                        :default no :risky t))))
+           (risky-step (car (hitl-plan-steps risky-plan))))
+      (hitl-plan-execute risky-plan)
+      (should (equal (caar events) (hitl-plan-id risky-plan)))
+      (should (eq (cadar events) 'blocked))
+      (hitl-plan-resolve-step risky-plan (hitl-plan-step-id risky-step) 'yes "alice")
+      (hitl-plan-execute risky-plan)
+      (should (eq (cadar events) 'complete)))))
+
 (provide 'hitl-plan-decide-test)
 ;;; hitl-plan-decide-test.el ends here

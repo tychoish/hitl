@@ -41,21 +41,34 @@ POLICY is `assume-default', `must-stop', or (set . VALUE)."
         'assume-default)))
 
 (defun hitl-plan-decide-check-policy (plan step policy)
-  "Validate POLICY for STEP of PLAN, including restricted risk checks."
+  "Validate POLICY for STEP of PLAN, including risky decision checks."
+  (ignore plan)
   (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)
   (when (and (plist-get (hitl-plan-step-target step) :risky)
-             (or (hitl-plan-restricted-p) (hitl-plan-origin-mcp-p plan))
              (not (eq policy 'must-stop)))
-    (user-error "Restricted risky decisions require a human answer")))
+    (user-error "Risky decisions require a human answer")))
+
+(defun hitl-plan-decide--answered-p (step)
+  "Return non-nil when STEP has a recorded human resolution."
+  (let ((meta (hitl-plan-step-meta step)))
+    (or (plist-get meta :answered-by)
+        (seq-some (lambda (ev)
+                    (and (eq (plist-get ev :event) 'resolved)
+                         (not (memq (plist-get ev :answerer) '(auto default)))))
+                  (hitl-plan-step-history step)))))
 
 (defun hitl-plan-decide--record (value policy)
   "Record the current decision's VALUE and log its effective POLICY."
-  (setf (hitl-plan-step-response hitl-plan-current-step) value)
-  (logx-info :cat 'hitl-plan
-             :msg (format "Decision %s step %s: %S (policy %S)"
-                          (hitl-plan-id hitl-plan-current-plan)
-                          (hitl-plan-step-id hitl-plan-current-step) value policy))
-  t)
+  (let* ((meta (hitl-plan-step-meta hitl-plan-current-step))
+         (who (plist-get meta :answered-by))
+         (when-at (plist-get meta :answered-at)))
+    (setf (hitl-plan-step-response hitl-plan-current-step) value)
+    (logx-info :cat 'hitl-plan
+               :msg (format "Decision %s step %s: %S (policy %S%s)"
+                            (hitl-plan-id hitl-plan-current-plan)
+                            (hitl-plan-step-id hitl-plan-current-step) value policy
+                            (if who (format ", by %s at %s" who (or when-at "?")) "")))
+    t))
 
 (defun hitl-plan-decide--apply ()
   "Resolve or suspend the current decision without prompting."
@@ -75,6 +88,9 @@ POLICY is `assume-default', `must-stop', or (set . VALUE)."
 
 (defun hitl-plan-decide--resume (response)
   "Validate and record the human RESPONSE to the current decision."
+  (when (and (plist-get hitl-plan-current-target :risky)
+             (not (hitl-plan-decide--answered-p hitl-plan-current-step)))
+    (user-error "Risky decision requires a recorded human answer"))
   (hitl-plan-decide-resolve hitl-plan-current-target (cons 'set response))
   (hitl-plan-decide--record
    response (or (plist-get (hitl-plan-step-request hitl-plan-current-step) :policy)

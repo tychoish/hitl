@@ -458,7 +458,7 @@ marked `:origin mcp' (never taken from ARGS), so it is untrusted: see
                   :note (when (eq log-notes 'one) note))))
       (when (hitl-plan-mcp-show-p args)
         (hitl-plan-mcp--show plan))
-      (hitl-plan-summary plan))))
+      (hitl-plan-summary plan nil t))))
 
 (defun hitl-plan-mcp-list (&rest args)
   "Return `plan_list' result for keyword ARGS.
@@ -485,9 +485,18 @@ ARGS may hold `:status' (a string or sequence), `:domain' and `:directory'."
 
 (defun hitl-plan-mcp-status (&rest args)
   "Return `plan_status' result for keyword ARGS.
-ARGS are `:plan_id' and optionally `:domain' and `:directory'."
+ARGS are `:plan_id' and optionally `:domain', `:directory', `:summary'
+\(default true), and `:include_ops' (default `hitl-plan-status-include-ops')."
   (hitl-plan-mcp--guard
-    (hitl-plan-summary (hitl-plan-mcp--plan args))))
+    (let* ((summary-cell (plist-member args :summary))
+           (summary (if summary-cell
+                        (not (memq (cadr summary-cell) '(nil :json-false)))
+                      t))
+           (ops-cell (plist-member args :include_ops))
+           (include-ops (if ops-cell
+                            (not (memq (cadr ops-cell) '(nil :json-false)))
+                          hitl-plan-status-include-ops)))
+      (hitl-plan-summary (hitl-plan-mcp--plan args) summary include-ops))))
 
 (defun hitl-plan-mcp-discard (&rest args)
   "Discard the plan named by keyword ARGS and close its review buffer.
@@ -576,11 +585,13 @@ background and the result reports its current status."
   (apply #'hitl-plan-mcp-list args))
 
 (mcpkit-register-tool 'plan_status 'hitl
-  :description "Return the status and step details of a saved plan."
+  :description "Return the status of a saved plan.  Defaults to compact summary mode (counts plus active, failed, and waiting steps); pass summary=false for all steps."
   :input-schema '(:type "object"
                   :properties (:plan_id (:type "string")
                                :domain (:type "string" :description "Domain whose directory holds the plan")
-                               :directory (:type "string" :description "Directory holding the plan"))
+                               :directory (:type "string" :description "Directory holding the plan")
+                               :summary (:type "boolean" :description "Compact summary mode (default true)")
+                               :include_ops (:type "boolean" :description "Include ops array in full mode (default false)"))
                   :required ["plan_id"])
   (apply #'hitl-plan-mcp-status args))
 
