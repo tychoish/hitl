@@ -684,5 +684,36 @@
         (should (< (length (prin1-to-string short))
                    (length (prin1-to-string full))))))))
 
+(ert-deftest hitl-plan-mcp-test/plan-execute-blocking-metadata-and-async-dispatch ()
+  "`plan_execute' declares `:blocking t' and still dispatches async domains."
+  (let* ((svc (hitl-mcp-register))
+         (tool (gethash "plan_execute" (mcpkit-service-tools svc))))
+    (should tool)
+    (should (eq (mcpkit-tool-blocking tool) t))
+    (should-not (mcpkit-tool-async tool))
+    (should (eq (mcpkit-tool-execution-mode tool) 'blocking)))
+  (hitl-plan-mcp-test--with-env
+    (let ((async-called nil)
+          (hitl-plan-agent-may-apply t))
+      (hitl-plan-register-domain 'async-stub
+        :label "Async Stub"
+        :async-p t
+        :resolve-target (lambda (tgt) tgt)
+        :format-target (lambda (tgt) (cons (plist-get tgt :file) (plist-get tgt :name))))
+      (hitl-plan-register-op 'async-stub 'run :key ?r :queueable t
+        :apply (lambda (&rest _) nil))
+      (let* ((created (hitl-plan-mcp-create
+                       :domain "async-stub"
+                       :targets [(:file "a.org" :name "A")]
+                       :ops [(:op "run")]
+                       :show :json-false))
+             (id (plist-get created :plan_id)))
+        (cl-letf (((symbol-function 'hitl-plan-execute-async)
+                   (lambda (plan)
+                     (setq async-called (hitl-plan-id plan))
+                     plan)))
+          (hitl-plan-mcp-test--call "plan_execute" (list :plan_id id))
+          (should (equal async-called id)))))))
+
 (provide 'hitl-plan-mcp-test)
 ;;; hitl-plan-mcp-test.el ends here

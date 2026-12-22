@@ -605,6 +605,7 @@ background and the result reports its current status."
   (apply #'hitl-plan-mcp-discard args))
 
 (mcpkit-register-tool 'plan_execute 'hitl
+  :blocking t
   :description "Execute a saved plan when `hitl-plan-agent-may-apply' is non-nil; otherwise open the review buffer and return awaiting_user_confirmation."
   :input-schema '(:type "object"
                   :properties (:plan_id (:type "string")
