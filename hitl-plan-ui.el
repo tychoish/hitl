@@ -808,6 +808,17 @@ DOMAIN restrict both the picker and the lookup of PLAN-ID."
         (cons 'set (read (read-string "Preset value (Lisp data): ")))
       val)))
 
+(defun hitl-plan-ui--update-ready-decision (plan step policy)
+  "Replace the human answer on ready STEP or let PLAN reevaluate POLICY."
+  (if (and (eq (car-safe policy) 'set) (not (hitl-plan-restricted-p)))
+      (hitl-plan-decide-answer-step plan step (cdr policy))
+    (setf (hitl-plan-step-status step) 'pending
+          (hitl-plan-step-response step) nil
+          (hitl-plan-step-meta step)
+          (thread-first (copy-sequence (hitl-plan-step-meta step))
+                        (plist-put :answered-by nil)
+                        (plist-put :answered-at nil)))))
+
 (defun hitl-plan-ui-set-decision-policy (plan step policy)
   "Set POLICY on decision STEP of PLAN; answer and resume a waiting step.
 For risky decisions, an explicit `(set . VALUE)' from an unrestricted
@@ -831,17 +842,18 @@ human records a human answer while keeping policy `must-stop'."
       (setf (hitl-plan-step-meta step)
             (plist-put (hitl-plan-step-meta step) :policy policy))
       (let ((result (hitl-plan-decide-resolve (hitl-plan-step-target step) policy)))
-        (if (and (eq status 'waiting) (plist-member result :value))
-            (progn
+        (cond
+         ((and (eq status 'waiting) (plist-member result :value))
+          (progn
               (hitl-plan-resolve-step plan (hitl-plan-step-id step)
                                       (plist-get result :value))
               (if (hitl-plan-async-plan-p plan)
                   (hitl-plan-execute-async plan)
-                (hitl-plan-execute plan)))
-          (when (and (eq status 'ready) (not set-p))
-            (setf (hitl-plan-step-status step) 'pending
-                  (hitl-plan-step-response step) nil))
-          (hitl-plan-save plan)))))
+                (hitl-plan-execute plan))))
+         ((eq status 'ready)
+          (hitl-plan-ui--update-ready-decision plan step policy)
+          (hitl-plan-save plan))
+         (t (hitl-plan-save plan))))))
     (hitl-plan-ui-refresh-plan plan)))
 
 (defun hitl-plan-ui-set-decision-policies (policy &optional confirm)
@@ -904,9 +916,8 @@ resume once."
                   (hitl-plan-resolve-step plan (hitl-plan-step-id step)
                                           (plist-get result :value))
                   (setq answered t)))
-            (when (and (eq status 'ready) (not set-p))
-              (setf (hitl-plan-step-status step) 'pending
-                    (hitl-plan-step-response step) nil))))))
+            (when (eq status 'ready)
+              (hitl-plan-ui--update-ready-decision plan step policy))))))
     (hitl-plan-save plan)
     (when answered
       (if (hitl-plan-async-plan-p plan)

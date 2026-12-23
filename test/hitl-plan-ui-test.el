@@ -1126,5 +1126,33 @@
                     (hitl-plan-step-status
                      (get-text-property (line-beginning-position) 'hitl-plan-step))))))))
 
+
+(ert-deftest hitl-plan-ui-test/replace-ready-decision-response ()
+  (dolist (bulk '(nil t))
+    (hitl-plan-ui-test--with-env
+      (require 'hitl-plan-decide)
+      (let* ((plan (hitl-plan-create
+                    :domain 'stub :execution 'steps :ops '(decide)
+                    :targets '((:id d1 :prompt "Proceed?"
+                                    :options ((nil . "No") (t . "Yes"))
+                                    :default t))))
+             (step (car (hitl-plan-steps plan))))
+        (hitl-plan-ui-set-decision-policy plan step 'must-stop)
+        (hitl-plan-execute plan)
+        (should (eq 'waiting (hitl-plan-step-status step)))
+        (hitl-plan-resolve-step plan (hitl-plan-step-id step) t "previous")
+        (with-current-buffer (hitl-plan-review plan nil)
+          (if bulk
+              (hitl-plan-ui-set-decision-policies '(set))
+            (hitl-plan-ui-set-decision-policy plan step '(set))))
+        (should (eq 'ready (hitl-plan-step-status step)))
+        (should-not (hitl-plan-step-response step))
+        (should (equal user-login-name
+                       (plist-get (hitl-plan-step-meta step) :answered-by)))
+        (hitl-plan-execute plan)
+        (should (eq 'complete (hitl-plan-status plan)))
+        (should-not (hitl-plan-step-response step))))))
+
+
 (provide 'hitl-plan-ui-test)
 ;;; hitl-plan-ui-test.el ends here
