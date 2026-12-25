@@ -430,5 +430,147 @@
                                     (eq (hitl-plan-decide-policy s) 'must-stop)))
                              (hitl-plan-steps risky-plan)))))))
 
+(ert-deftest hitl-plan-decide-ui-review-all-ahead-of-time ()
+  "Reviewing decisions ahead of time displays summary, expands details, and saves answers without executing."
+  (require 'hitl-plan-ui)
+  (hitl-plan-decide-test--with-plan
+    (setf (hitl-plan-domain-resolve-target (hitl-plan-get-domain 'decision-test))
+          #'identity)
+    (let* ((applied nil)
+           (_ (hitl-plan-register-op 'decision-test 'work
+                :apply (lambda () (push hitl-plan-current-target applied))))
+           (mixed (hitl-plan-create
+                   :domain 'decision-test :execution 'steps :ops '(decide)
+                   :targets '((:id d1 :prompt "Delete branch?"
+                                   :context "Already merged"
+                                   :options ((nil . "Keep") (t . "Delete"))
+                                   :default nil :risky t)))))
+      (hitl-plan-insert-steps
+       mixed nil
+       '((:op work :target "step-a")
+         (:op decide :target (:id d2 :prompt "Notify team?"
+                                  :options ((no . "Quiet") (yes . "Notify"))
+                                  :default no))
+         (:op decide :target (:id d3 :prompt "Tag release?"
+                                  :options ((skip . "Skip") (tag . "Tag"))
+                                  :default skip))))
+      (with-temp-buffer
+        (hitl-plan-mode)
+        (setq hitl-plan-ui--plan mixed)
+        (hitl-plan-ui--render mixed)
+        (let ((s (buffer-string)))
+          (should (string-match-p "^Decisions: +0/3 decided (3 pending, 1 risky awaiting answer)$" s))
+          (should (string-match-p "\\[RISKY\\]" s)))
+        ;; Toggle-all expands all 3 decision steps, then collapses them.
+        (hitl-plan-ui-toggle-all-decisions)
+        (let ((s (buffer-string)))
+          (should (string-match-p "Prompt: +Delete branch\\?" s))
+          (should (string-match-p "Context: +Already merged" s))
+          (should (string-match-p "- Keep \\[default\\]" s))
+          (should (string-match-p "- Quiet \\[default\\]" s))
+          (should (string-match-p "- Tag" s)))
+        (hitl-plan-ui-toggle-all-decisions)
+        (should-not (string-match-p "Prompt: +Delete branch\\?" (buffer-string)))
+        ;; Review all 3 ahead of time: answer d1 (Delete), assume default d2, skip d3.
+        (let ((answers '("Delete" "Policy: assume default (Quiet)" "Skip (leave unchanged)"))
+              (prompts nil)
+              (msgs nil))
+          (cl-letf (((symbol-function 'hitl-plan-ui--complete)
+                     (lambda (prompt _cands &rest _)
+                       (push prompt prompts)
+                       (pop answers)))
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (push (apply #'format fmt args) msgs))))
+            (hitl-plan-ui-review-decisions))
+          (should (= 3 (length prompts)))
+          (should (string-match-p "\\[1/3 RISKY\\] Delete branch\\?" (nth 2 prompts)))
+          (should (string-match-p "\\[2/3\\] Notify team\\?" (nth 1 prompts)))
+          (should (string-match-p "\\[3/3\\] Tag release\\?" (nth 0 prompts)))
+          (should (seq-some (lambda (m)
+                              (string-match-p "Reviewed 3 decision(s): 1 answered, 1 policy set, 1 unchanged" m))
+                            msgs)))
+        ;; Nothing executed yet; d1 is ready with must-stop preserved, d2 pending, d3 pending.
+        (should-not applied)
+        (let ((d1 (nth 0 (hitl-plan-steps mixed)))
+              (d2 (nth 2 (hitl-plan-steps mixed)))
+              (d3 (nth 3 (hitl-plan-steps mixed))))
+          (should (eq (hitl-plan-step-status d1) 'ready))
+          (should (eq (hitl-plan-step-response d1) t))
+          (should (eq (hitl-plan-decide-policy d1) 'must-stop))
+          (should (plist-get (hitl-plan-step-meta d1) :answered-by))
+          (should (eq (hitl-plan-step-status d2) 'pending))
+          (should (eq (hitl-plan-decide-policy d2) 'assume-default))
+          (should (eq (hitl-plan-step-status d3) 'pending)))
+        (let ((s (buffer-string)))
+          (should (string-match-p "^Decisions: +1/3 decided (2 pending)$" s))
+          (should (string-match-p "- Delete \\[chosen\\]" s)))
+        ;; Executing now runs all steps smoothly without halting.
+        (hitl-plan-execute mixed)
+        (should (eq (hitl-plan-status mixed) 'complete))
+        (should (equal applied '("step-a")))))))
+
+(ert-deftest hitl-plan-decide-ui-review-restricted-and-reset ()
+  "Restricted callers cannot review decisions; choosing a policy resets a ready step."
+  (require 'hitl-plan-ui)
+  (hitl-plan-decide-test--with-plan
+    (with-temp-buffer
+      (hitl-plan-mode)
+      (setq hitl-plan-ui--plan plan)
+      (let ((hitl-plan-restricted t))
+        (should-error (hitl-plan-ui-review-decisions) :type 'user-error))
+      ;; Pre-answer, then reset back to must-stop policy during review.
+      (hitl-plan-decide-answer-step plan step 'yes "alice")
+      (should (eq (hitl-plan-step-status step) 'ready))
+      (cl-letf (((symbol-function 'hitl-plan-ui--complete)
+                 (lambda (&rest _) "Policy: must stop")))
+        (hitl-plan-ui-review-decisions))
+      (should (eq (hitl-plan-step-status step) 'pending))
+      (should-not (hitl-plan-step-response step))
+      (should-not (plist-get (hitl-plan-step-meta step) :answered-by))
+      (should (eq (hitl-plan-decide-policy step) 'must-stop))
+      ;; Waiting decision + assume-default resolves to default without executing.
+      (hitl-plan-execute plan)
+      (should (eq (hitl-plan-step-status step) 'waiting))
+      (cl-letf (((symbol-function 'hitl-plan-ui--complete)
+                 (lambda (&rest _) "Policy: assume default (No)")))
+        (hitl-plan-ui-review-decisions))
+      (should (eq (hitl-plan-step-status step) 'ready))
+      (should (eq (hitl-plan-step-response step) 'no)))))
+
+(ert-deftest hitl-plan-decide-ui-review-duplicate-labels-and-quit ()
+  "Duplicate option labels are disambiguated and C-g preserves earlier saved answers."
+  (require 'hitl-plan-ui)
+  (hitl-plan-decide-test--with-plan
+    (let* ((dup-plan (hitl-plan-create
+                      :domain 'decision-test :execution 'steps :ops '(decide)
+                      :targets '((:id d1 :prompt "First"
+                                      :options ((a . "Same") (b . "Same"))
+                                      :default a)
+                                 (:id d2 :prompt "Second"
+                                      :options ((no . "No") (yes . "Yes"))
+                                      :default no))))
+           (d1 (nth 0 (hitl-plan-steps dup-plan)))
+           (d2 (nth 1 (hitl-plan-steps dup-plan)))
+           (calls 0))
+      (with-temp-buffer
+        (hitl-plan-mode)
+        (setq hitl-plan-ui--plan dup-plan)
+        (cl-letf (((symbol-function 'hitl-plan-ui--complete)
+                   (lambda (_prompt cands &rest _)
+                     (cl-incf calls)
+                     (if (= calls 1)
+                         (progn
+                           (should (assoc "Same (a)" cands))
+                           (should (assoc "Same (b)" cands))
+                           "Same (b)")
+                       (signal 'quit nil)))))
+          (condition-case nil
+              (hitl-plan-ui-review-decisions)
+            (quit nil)))
+        (should (eq (hitl-plan-step-status d1) 'ready))
+        (should (eq (hitl-plan-step-response d1) 'b))
+        (should (eq (hitl-plan-step-status d2) 'pending))))))
+
 (provide 'hitl-plan-decide-test)
 ;;; hitl-plan-decide-test.el ends here

@@ -237,7 +237,11 @@ The async =confirm-step= setting forces decisions to stop and survives
 suspension. Non-decision steps no longer prompt from the async timer.
 
 In review, =d= opens an option transient, =TAB= folds context, options,
-response and history, and =B= sets one policy on unfinished decisions.
+response and history, =b t= (or =S-TAB=) expands or collapses all decisions
+at once, =b v= walks through every unfinished decision ahead of time without
+executing the plan (showing a =Decisions:= summary line in the header and
+=[RISKY]= markers on unanswered risky rows), and =b p= sets one policy on
+unfinished decisions.
 Bulk edits validate every affected step before changing any. Waiting rows
 show the question even when folded. Selecting an option on a waiting step
 records the answer and resumes execution. Menus support up to 26 options
@@ -464,6 +468,8 @@ each step's status and target.
 | =f=                   | Dispatch the domain's recovery action for a failed step |
 | =d=                   | Choose a decision option or policy                      |
 | =TAB=                 | Fold or expand decision details                         |
+| =b t=, =S-TAB=        | Expand or collapse all decision details                 |
+| =b v=                 | Review all unfinished decisions ahead of time           |
 | =b p=                 | Set a policy on all unfinished decisions                |
 | =b x=                 | Cancel asynchronous execution                          |
 | =b d=                 | Set asynchronous execution delay                       |

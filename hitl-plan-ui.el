@@ -238,10 +238,13 @@ column 0 so untrusted text cannot spoof review-buffer headers."
                              (or (cdr (assoc (hitl-plan-step-response step)
                                              (plist-get target :options)))
                                  (format "%S" (hitl-plan-step-response step))))))
-                     (cons "" (format "decide: %s [%S > %S]%s%s"
+                     (cons "" (format "decide: %s [%S > %S]%s%s%s"
                                       (or (plist-get target :id) "decision")
                                       (plist-get target :default)
                                       (hitl-plan-decide-policy step)
+                                      (if (and (plist-get target :risky) (not answered))
+                                          " [RISKY]"
+                                        "")
                                       (if answered
                                           (format " -> %s (answered by %s%s)"
                                                   choice-label
@@ -374,7 +377,9 @@ MULTI-OP adds an op column.  Optional WIDTHS is a plist from
      ("g" "refresh" hitl-plan-ui-refresh)
      ("q" "quit" quit-window)
      ("," "commands" hitl-plan-ui-command))
-    ("View" ("t" "follow" hitl-plan-ui-toggle-follow)))
+    ("View" ("t" "follow" hitl-plan-ui-toggle-follow)
+     ("b v" "review" hitl-plan-ui-review-decisions)
+     ("b t" "fold all" hitl-plan-ui-toggle-all-decisions)))
   "Review-buffer commands as (GROUP (KEYS LABEL COMMAND)...).
 Drives both the keys legend and the `hitl-plan-ui-command' picker; each
 group renders as one short line.")
@@ -487,6 +492,8 @@ step finishes, lands on the first actionable step instead of a done one."
                      (mapconcat (lambda (c) (format ", %d %s" (cdr c)
                                                     (hitl-plan-ui-clean-string (car c) 40)))
                                 (hitl-plan-other-counts plan) ""))))
+    (when-let* ((ds (hitl-plan-ui--decision-summary plan)))
+      (insert ds "\n"))
     (when stats
       (insert (format "Duration:    %s wall (%s active, %s waiting)\n"
                       (hitl-plan-ui--format-duration (plist-get stats :wall-time))
@@ -584,16 +591,7 @@ step finishes, lands on the first actionable step instead of a done one."
           (setf (map-elt step-starts (hitl-plan-step-id step)) start)
           (insert (hitl-plan-ui--format-step plan step multi widths))
           (when (memq (hitl-plan-step-id step) hitl-plan-ui--open-decisions)
-            (let* ((target (hitl-plan-step-target step))
-                   (detail-start (point)))
-              (dolist (detail (list (plist-get target :prompt)
-                                    (plist-get target :context)
-                                    (plist-get target :options)
-                                    (hitl-plan-step-response step)
-                                    (hitl-plan-step-history step)))
-                (when detail
-                  (insert "    " (hitl-plan-ui-clean-string detail 1000) "\n")))
-              (add-text-properties detail-start (point) (list 'hitl-plan-step step))))
+            (hitl-plan-ui--insert-decision-details step))
           (let ((status (hitl-plan-step-status step))
                 (step-id (hitl-plan-step-id step)))
             (unless (map-elt first-by-status status)
@@ -753,6 +751,77 @@ DOMAIN restrict both the picker and the lookup of PLAN-ID."
 
 ;;; Commands
 
+(defun hitl-plan-ui--decision-steps (plan &optional statuses)
+  "Return decision steps of PLAN in order, optionally filtered by STATUSES."
+  (seq-filter
+   (lambda (step)
+     (and (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
+          (or (null statuses)
+              (memq (hitl-plan-step-status step) statuses))))
+   (hitl-plan-steps plan)))
+
+(defun hitl-plan-ui--decision-summary (plan)
+  "Return a header summary line for decision steps in PLAN, or nil."
+  (when-let* ((steps (hitl-plan-ui--decision-steps plan)))
+    (let* ((total (length steps))
+           (decided (seq-count (lambda (s) (memq (hitl-plan-step-status s) '(ready done)))
+                               steps))
+           (pending (seq-count (lambda (s) (eq (hitl-plan-step-status s) 'pending))
+                               steps))
+           (waiting (seq-count (lambda (s) (eq (hitl-plan-step-status s) 'waiting))
+                               steps))
+           (risky (seq-count (lambda (s)
+                               (and (memq (hitl-plan-step-status s) '(pending waiting))
+                                    (plist-get (hitl-plan-step-target s) :risky)))
+                             steps))
+           (parts (delq nil
+                        (list (when (> pending 0) (format "%d pending" pending))
+                              (when (> waiting 0) (format "%d waiting" waiting))
+                              (when (> risky 0) (format "%d risky awaiting answer" risky))))))
+      (format "Decisions:   %d/%d decided%s"
+              decided total
+              (if parts (concat " (" (string-join parts ", ") ")") "")))))
+
+(defun hitl-plan-ui--insert-decision-details (step)
+  "Insert readable, sanitized details for decision STEP."
+  (let* ((target (hitl-plan-step-target step))
+         (status (hitl-plan-step-status step))
+         (meta (hitl-plan-step-meta step))
+         (default (plist-get target :default))
+         (answered (memq status '(ready done)))
+         (response (hitl-plan-step-response step))
+         (detail-start (point)))
+    (when-let* ((prompt (plist-get target :prompt)))
+      (insert "    Prompt:   " (hitl-plan-ui-clean-string prompt 1000) "\n"))
+    (when-let* ((ctx (plist-get target :context)))
+      (insert "    Context:  " (hitl-plan-ui-clean-string ctx 1000) "\n"))
+    (insert "    Policy:   "
+            (hitl-plan-ui-clean-string (hitl-plan-decide-policy step) 100)
+            (if (plist-get target :risky) " [RISKY]" "")
+            "\n")
+    (when-let* ((options (plist-get target :options)))
+      (insert "    Options:\n")
+      (dolist (opt options)
+        (insert "      - "
+                (hitl-plan-ui-clean-string (cdr opt) 200)
+                (if (equal (car opt) default) " [default]" "")
+                (if (and answered (equal (car opt) response)) " [chosen]" "")
+                "\n")))
+    (when answered
+      (insert "    Response: "
+              (hitl-plan-ui-clean-string (hitl-plan-ui--option-label step response) 200)
+              (if-let* ((who (plist-get meta :answered-by)))
+                  (format " (answered by %s%s)"
+                          (hitl-plan-ui-clean-string who 60)
+                          (if-let* ((at (plist-get meta :answered-at)))
+                              (concat " @ " (hitl-plan-ui-clean-string at 40))
+                            ""))
+                "")
+              "\n"))
+    (when-let* ((history (hitl-plan-step-history step)))
+      (insert "    History:  " (hitl-plan-ui-clean-string history 1000) "\n"))
+    (add-text-properties detail-start (point) (list 'hitl-plan-step step))))
+
 (defun hitl-plan-ui-toggle-decision ()
   "Toggle details for the decision at point."
   (interactive)
@@ -765,6 +834,141 @@ DOMAIN restrict both the picker and the lookup of PLAN-ID."
               (remq step-id hitl-plan-ui--open-decisions)
             (cons step-id hitl-plan-ui--open-decisions)))
     (hitl-plan-ui--render (hitl-plan-ui--plan))))
+
+(defun hitl-plan-ui-toggle-all-decisions ()
+  "Expand all decision details if any are collapsed, otherwise collapse all."
+  (interactive)
+  (let* ((plan (hitl-plan-ui--plan))
+         (ids (mapcar #'hitl-plan-step-id (hitl-plan-ui--decision-steps plan))))
+    (unless ids
+      (user-error "No decisions in this plan"))
+    (setq hitl-plan-ui--open-decisions
+          (if (seq-every-p (lambda (id) (memq id hitl-plan-ui--open-decisions)) ids)
+              nil
+            ids))
+    (hitl-plan-ui--render plan)))
+
+(defun hitl-plan-ui--goto-step-id (step-id)
+  "Move point to the first line belonging to STEP-ID in the current buffer."
+  (let ((found nil))
+    (save-excursion
+      (goto-char (point-min))
+      (while (and (not found) (not (eobp)))
+        (let ((step (get-text-property (point) 'hitl-plan-step)))
+          (when (and step (eql (hitl-plan-step-id step) step-id))
+            (setq found (point))))
+        (unless found (forward-line 1))))
+    (when found
+      (goto-char found)
+      (when-let* ((win (get-buffer-window (current-buffer) t)))
+        (set-window-point win found)))))
+
+(defun hitl-plan-ui--review-decision-choices (step)
+  "Build completion entries (DISPLAY ANNOTATION ACTION . VALUE) for STEP."
+  (let* ((target (hitl-plan-step-target step))
+         (options (plist-get target :options))
+         (default (plist-get target :default))
+         (risky (plist-get target :risky))
+         (answered (eq (hitl-plan-step-status step) 'ready))
+         (current (hitl-plan-step-response step))
+         (raw-labels (mapcar (lambda (opt) (hitl-plan-ui-clean-string (cdr opt) 100))
+                             options))
+         (has-dups (/= (length raw-labels) (length (seq-uniq raw-labels #'equal))))
+         (entries nil))
+    (cl-mapc
+     (lambda (opt label)
+       (let* ((val (car opt))
+              (display (if has-dups
+                           (format "%s (%s)" label (hitl-plan-ui-clean-string val 40))
+                         label))
+              (tags (delq nil
+                          (list (when (equal val default) "[default]")
+                                (when (and answered (equal val current)) "[current]")))))
+         (push (cons display
+                     (cons (string-join tags " ")
+                           (cons 'answer val)))
+               entries)))
+     options raw-labels)
+    (setq entries (nreverse entries))
+    (unless risky
+      (setq entries
+            (append entries
+                    (list (cons (format "Policy: assume default (%s)"
+                                        (hitl-plan-ui-clean-string
+                                         (hitl-plan-ui--option-label step default) 60))
+                                (cons "use default at execution"
+                                      '(policy . assume-default)))))))
+    (append entries
+            (list (cons "Policy: must stop"
+                        (cons "pause for input at execution" '(policy . must-stop)))
+                  (cons "Skip (leave unchanged)"
+                        (cons "keep current decision state" '(skip . nil)))))))
+
+(defun hitl-plan-ui-review-decisions ()
+  "Review and decide all unfinished decision points ahead of time.
+Walks every `pending', `waiting', and `ready' decision step in plan order,
+expanding details in the review buffer and saving each choice immediately.
+Never executes the plan; press \\[hitl-plan-ui-execute] once review is done."
+  (interactive)
+  (when (hitl-plan-restricted-p)
+    (user-error "Decision review requires human interaction"))
+  (let* ((plan (hitl-plan-ui--plan))
+         (steps (hitl-plan-ui--decision-steps plan '(pending waiting ready)))
+         (total (length steps))
+         (answered 0)
+         (policy-set 0)
+         (unchanged 0)
+         (index 0))
+    (unless steps
+      (user-error "No unfinished decisions in this plan"))
+    (setq hitl-plan-ui--open-decisions
+          (seq-uniq (append (mapcar #'hitl-plan-step-id steps)
+                            hitl-plan-ui--open-decisions)
+                    #'eql))
+    (unwind-protect
+        (dolist (step steps)
+          (cl-incf index)
+          (when (buffer-live-p (current-buffer))
+            (hitl-plan-ui--render plan)
+            (hitl-plan-ui--goto-step-id (hitl-plan-step-id step)))
+          (let* ((target (hitl-plan-step-target step))
+                 (risky (plist-get target :risky))
+                 (prompt (format "[%d/%d%s] %s: "
+                                 index total
+                                 (if risky " RISKY" "")
+                                 (hitl-plan-ui-clean-string
+                                  (or (plist-get target :prompt) "Decision") 80)))
+                 (table (hitl-plan-ui--review-decision-choices step))
+                 (cands (mapcar (lambda (e) (cons (car e) (cadr e))) table))
+                 (picked (hitl-plan-ui--complete
+                          prompt cands 'hitl-plan-decision nil))
+                 (action (cddr (assoc picked table))))
+            (pcase action
+              (`(answer . ,val)
+               (hitl-plan-decide-answer-step plan step val)
+               (cl-incf answered))
+              (`(policy . ,pol)
+               (hitl-plan-decide-check-policy plan step pol)
+               (setf (hitl-plan-step-meta step)
+                     (plist-put (copy-sequence (hitl-plan-step-meta step)) :policy pol))
+               (cond
+                ((and (eq (hitl-plan-step-status step) 'waiting)
+                      (eq pol 'assume-default))
+                 (hitl-plan-decide-answer-step plan step (plist-get target :default))
+                 (cl-incf answered))
+                (t
+                 (when (eq (hitl-plan-step-status step) 'ready)
+                   (hitl-plan-ui--update-ready-decision plan step pol))
+                 (hitl-plan-save plan)
+                 (cl-incf policy-set))))
+              (_
+               (cl-incf unchanged)))))
+      (when (buffer-live-p (current-buffer))
+        (hitl-plan-ui--render plan))
+      (hitl-plan-ui--update-indicator))
+    (message "Reviewed %d decision(s): %d answered, %d policy set, %d unchanged%s"
+             total answered policy-set unchanged
+             (if (> answered 0) " (run c/x to execute)" ""))))
 
 (defun hitl-plan-ui--option-label (step value)
   "Return the display label for VALUE in decision STEP, or formatted VALUE."
@@ -865,20 +1069,10 @@ bulk.  Resolve waiting decisions when POLICY supplies a value, then
 resume once."
   (interactive
    (let* ((plan (hitl-plan-ui--plan))
-          (steps (seq-filter
-                  (lambda (step)
-                    (and (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
-                         (memq (hitl-plan-step-status step)
-                               '(pending waiting ready))))
-                  (hitl-plan-steps plan))))
+          (steps (hitl-plan-ui--decision-steps plan '(pending waiting ready))))
      (list (hitl-plan-ui--read-decision-policy steps) t)))
   (let* ((plan (hitl-plan-ui--plan))
-         (steps (seq-filter
-                 (lambda (step)
-                   (and (eq (hitl-plan-op-name (hitl-plan-step-op step)) 'decide)
-                        (memq (hitl-plan-step-status step)
-                              '(pending waiting ready))))
-                 (hitl-plan-steps plan)))
+         (steps (hitl-plan-ui--decision-steps plan '(pending waiting ready)))
          (set-p (eq (car-safe policy) 'set))
          (human-set-p (and set-p (not (hitl-plan-restricted-p))))
          (risky-steps (seq-filter
@@ -1456,7 +1650,11 @@ For callers (such as the MCP tools) that change PLAN outside the buffer."
   "f"       #'hitl-plan-ui-recover-step
   "d"       #'hitl-plan-ui-decision
   "TAB"     #'hitl-plan-ui-toggle-decision
+  "b t"     #'hitl-plan-ui-toggle-all-decisions
+  "S-TAB"   #'hitl-plan-ui-toggle-all-decisions
+  "<backtab>" #'hitl-plan-ui-toggle-all-decisions
   "b p"     #'hitl-plan-ui-set-decision-policies
+  "b v"     #'hitl-plan-ui-review-decisions
   "k"       #'hitl-plan-ui-discard
   ","       #'hitl-plan-ui-command
   "q"       #'quit-window)
