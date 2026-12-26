@@ -1185,5 +1185,22 @@
             (should (equal "dir/foo.el" (car cols)))
             (should (string-prefix-p "▾ decide: " (cdr cols)))))))))
 
+(ert-deftest hitl-plan-ui-test/insert-description-wraps-without-field-truncation ()
+  "`hitl-plan-ui--insert-description' wraps long text without field truncation."
+  (let ((desc (mapconcat (lambda (i) (format "word-%02d" i))
+                         (number-sequence 1 40) " ")))
+    (should (> (length desc) hitl-plan-ui-max-field-width))
+    (with-temp-buffer
+      (let ((fill-column 60))
+        (hitl-plan-ui--insert-description desc))
+      (let ((lines (split-string (string-trim-right (buffer-string) "\n") "\n")))
+        (should (> (length lines) 1))
+        (should (string-prefix-p "Description: " (car lines)))
+        (seq-do (lambda (line)
+                  (should (string-prefix-p "             " line))
+                  (should (<= (string-width line) 60)))
+                (cdr lines))
+        (should (string-match-p "word-40" (buffer-string)))))))
+
 (provide 'hitl-plan-ui-test)
 ;;; hitl-plan-ui-test.el ends here

@@ -255,33 +255,60 @@ Walks lists, vectors and hash tables, to a bounded depth."
   "Keys that `plan_create' never accepts: they are set by hitl, not callers.")
 
 (defun hitl-plan-mcp--validate-create-args (args)
-  "Validate the `plan_create' plist ARGS and return (TARGETS OPS).
-TARGETS is nil when absent (the domain builds them).  Signal an error for
-forbidden or ill-typed arguments, or when the plan would exceed
-`hitl-plan-max-steps' or `hitl-plan-max-string-length'."
-  (dolist (k hitl-plan-mcp--forbidden-create-args)
-    (when (plist-member args k)
-      (error "Argument `%s' is not accepted" (substring (symbol-name k) 1))))
-  (hitl-plan-mcp--check-optional-string "description" (plist-get args :description))
+  "Validate the `plan_create' plist ARGS and return (TARGETS OPS STEPS).
+TARGETS is nil when absent (the domain builds them).  STEPS is non-nil
+for heterogeneous ordered plans.  Signal an error for forbidden or
+ill-typed arguments, or when the plan would exceed `hitl-plan-max-steps'
+or `hitl-plan-max-string-length'."
+  (seq-do (lambda (k)
+            (when (plist-member args k)
+              (error "Argument `%s' is not accepted"
+                     (substring (symbol-name k) 1))))
+          hitl-plan-mcp--forbidden-create-args)
+  (hitl-plan-mcp--check-optional-string
+   "description" (plist-get args :description))
   (hitl-plan-mcp--check-optional-string "note" (plist-get args :note))
-  (hitl-plan-mcp--check-optional-string "directory" (plist-get args :directory))
-  (let ((scope (plist-get args :scope))
-        (ops (hitl-plan-mcp--list-of "ops" (plist-get args :ops) #'hitl-plan-mcp--object-p))
-        (targets (and (plist-get args :targets)
-                      (hitl-plan-mcp--list-of "targets" (plist-get args :targets)
-                                              (lambda (e) (and e (hitl-plan-mcp--plist-p e)))))))
+  (hitl-plan-mcp--check-optional-string
+   "directory" (plist-get args :directory))
+  (let* ((scope (plist-get args :scope))
+         (raw-ops (plist-get args :ops))
+         (raw-steps (plist-get args :steps))
+         (ops (and raw-ops
+                   (hitl-plan-mcp--list-of
+                    "ops" raw-ops #'hitl-plan-mcp--object-p)))
+         (steps (and raw-steps
+                     (hitl-plan-mcp--list-of
+                      "steps" raw-steps #'hitl-plan-mcp--object-p)))
+         (targets (and (plist-get args :targets)
+                       (hitl-plan-mcp--list-of
+                        "targets" (plist-get args :targets)
+                        (lambda (e) (and e (hitl-plan-mcp--plist-p e)))))))
     (when (and scope (not (hitl-plan-mcp--plist-p scope)))
       (error "`scope' must be an object"))
-    (dolist (e ops)
-      (let ((raw (hitl-plan-mcp--json-get e 'args)))
-        (unless (or (null raw) (hash-table-p raw) (vectorp raw)
-                    (and (consp raw) (proper-list-p raw)))
-          (error "Operation `args' must be an object or an array"))))
-    (hitl-plan-mcp--check-count (* (length targets) (max 1 (length ops))))
+    (when (and steps (or ops targets))
+      (error "Cannot specify both `steps' and `ops'/`targets'"))
+    (when (and (null steps) (null ops))
+      (error "Either `ops' or `steps' is required"))
+    (seq-do (lambda (e)
+              (let ((raw (hitl-plan-mcp--json-get e 'args)))
+                (unless (or (null raw) (hash-table-p raw) (vectorp raw)
+                            (and (consp raw) (proper-list-p raw)))
+                  (error "Operation `args' must be an object or an array"))))
+            (or steps ops))
+    (when steps
+      (seq-do (lambda (e)
+                (let ((tgt (hitl-plan-mcp--json-get e 'target)))
+                  (unless (or (null tgt) (hitl-plan-mcp--object-p tgt))
+                    (error "Step `target' must be an object"))))
+              steps))
+    (if steps
+        (hitl-plan-mcp--check-count (length steps))
+      (hitl-plan-mcp--check-count (* (length targets) (max 1 (length ops)))))
     (hitl-plan-mcp--check-strings "scope" scope)
     (hitl-plan-mcp--check-strings "targets" targets)
     (hitl-plan-mcp--check-strings "ops" ops)
-    (list targets ops)))
+    (hitl-plan-mcp--check-strings "steps" steps)
+    (list targets ops steps)))
 
 (defmacro hitl-plan-mcp--cleaning-buffers (&rest body)
   "Run BODY, then kill the unmodified file buffers it created.
@@ -324,6 +351,43 @@ Building a plan must not leave buffers (and so file-local state) behind."
                 (problem (apply validate parsed)))
       (error "Invalid args for `%s': %s" name problem))
     (hitl-plan-op--make :name name :args parsed)))
+
+(defun hitl-plan-mcp--parse-decide-target (target)
+  "Convert JSON decide TARGET object into a decision target plist."
+  (let* ((file (hitl-plan-mcp--json-get target 'file))
+         (line (hitl-plan-mcp--json-get target 'line))
+         (pos (hitl-plan-mcp--json-get target 'pos))
+         (snippet (hitl-plan-mcp--json-get target 'snippet))
+         (prompt (hitl-plan-mcp--json-get target 'prompt))
+         (id (or (hitl-plan-mcp--json-get target 'id)
+                 (when (stringp file)
+                   (file-name-nondirectory file))
+                 (when (stringp prompt)
+                   (truncate-string-to-width prompt 40 nil nil "..."))))
+         (plist (list :id id
+                      :prompt prompt
+                      :options
+                      (seq-map
+                       (lambda (option)
+                         (cons (hitl-plan-mcp--json-get option 'value)
+                               (hitl-plan-mcp--json-get option 'label)))
+                       (append (hitl-plan-mcp--json-get target 'options) nil))
+                      :default (hitl-plan-mcp--json-get target 'default)
+                      :context (hitl-plan-mcp--json-get target 'context)
+                      :risky (eq (hitl-plan-mcp--json-get target 'risky) t))))
+    (when file (setq plist (plist-put plist :file file)))
+    (when line (setq plist (plist-put plist :line line)))
+    (when pos (setq plist (plist-put plist :pos pos)))
+    (when snippet (setq plist (plist-put plist :snippet snippet)))
+    plist))
+
+(defun hitl-plan-mcp--sanitize-target (domain target)
+  "Sanitize a single explicit TARGET for DOMAIN via `:sanitize-target'."
+  (let* ((dom (hitl-plan-get-domain domain))
+         (sanitize (hitl-plan-domain-sanitize-target dom)))
+    (if sanitize
+        (funcall sanitize target)
+      target)))
 
 (defun hitl-plan-mcp--targets (domain args explicit)
   "Return the targets for ARGS in DOMAIN.
@@ -403,74 +467,74 @@ one is left alone."
 (defun hitl-plan-mcp-create (&rest args)
   "Create and save a plan from keyword ARGS; return its summary plist.
 ARGS are the `plan_create' arguments: `:domain', `:targets', `:scope',
-`:ops', `:description', `:log_notes', `:note', `:directory' and `:show'.
-The arguments are validated and size capped (`hitl-plan-max-steps',
-`hitl-plan-max-string-length') before anything is saved.  The plan is
-marked `:origin mcp' (never taken from ARGS), so it is untrusted: see
-`hitl-plan-origin-mcp-p'.  Errors are returned as (:error MESSAGE)."
+`:ops', `:steps', `:description', `:log_notes', `:note', `:directory' and
+`:show'.  The arguments are validated and size capped
+\(`hitl-plan-max-steps', `hitl-plan-max-string-length') before anything
+is saved.  The plan is marked `:origin mcp' (never taken from ARGS), so
+it is untrusted: see `hitl-plan-origin-mcp-p'.  Errors are returned as
+\(:error MESSAGE)."
   (hitl-plan-mcp--guard
     (let* ((hitl-plan-restricted t)
            (domain (hitl-plan-mcp--domain args))
            (checked (hitl-plan-mcp--validate-create-args args))
-           (explicit (car checked))
-           (raw-ops (cadr checked))
+           (explicit (nth 0 checked))
+           (raw-ops (nth 1 checked))
+           (raw-steps (nth 2 checked))
            (log-notes (hitl-plan-mcp--parse-log-notes (plist-get args :log_notes)))
-           (_ (unless raw-ops (error "At least one operation in `ops' is required")))
-           (ops (mapcar (lambda (e) (hitl-plan-mcp--parse-op domain e)) raw-ops))
            (note (plist-get args :note))
            (_ (when (and (eq log-notes 'one) (null note))
                 (error "`note' is required when log_notes is `one'")))
-           (decisions (seq-every-p
-                       (lambda (op) (eq (hitl-plan-op-name op) 'decide)) ops))
+           (parsed-steps
+            (when raw-steps
+              (hitl-plan-mcp--cleaning-buffers
+               (seq-map
+                (lambda (entry)
+                  (let* ((op (hitl-plan-mcp--parse-op domain entry))
+                         (raw-target (hitl-plan-mcp--json-get entry 'target))
+                         (target (if (eq (hitl-plan-op-name op) 'decide)
+                                     (hitl-plan-mcp--parse-decide-target raw-target)
+                                   (hitl-plan-mcp--sanitize-target domain raw-target))))
+                    (list :op op :target target)))
+                raw-steps))))
+           (ops (if parsed-steps
+                    (seq-uniq (seq-map (lambda (s) (plist-get s :op)) parsed-steps)
+                              #'equal)
+                  (seq-map (lambda (e) (hitl-plan-mcp--parse-op domain e)) raw-ops)))
+           (decisions (and (not parsed-steps)
+                           (seq-every-p
+                            (lambda (op) (eq (hitl-plan-op-name op) 'decide))
+                            ops)))
            (execution (or (plist-get args :execution)
-                          (if decisions "steps" "bulk")))
+                          (if (or parsed-steps decisions) "steps" "bulk")))
            (_ (unless (member execution '("bulk" "steps"))
                 (user-error "Unknown execution mode: %s" execution)))
+           (_ (when (and parsed-steps (not (equal execution "steps")))
+                (user-error "Explicit steps require ordered execution")))
            (_ (when (and decisions (not (equal execution "steps")))
                 (user-error "Decisions require ordered execution")))
            (targets
-            (if decisions
-                (mapcar
-                 (lambda (target)
-                   (let* ((file (hitl-plan-mcp--json-get target 'file))
-                          (line (hitl-plan-mcp--json-get target 'line))
-                          (pos (hitl-plan-mcp--json-get target 'pos))
-                          (snippet (hitl-plan-mcp--json-get target 'snippet))
-                          (prompt (hitl-plan-mcp--json-get target 'prompt))
-                          (id (or (hitl-plan-mcp--json-get target 'id)
-                                  (when (stringp file)
-                                    (file-name-nondirectory file))
-                                  (when (stringp prompt)
-                                    (truncate-string-to-width prompt 40 nil nil "..."))))
-                          (plist (list :id id
-                                       :prompt prompt
-                                       :options
-                                       (mapcar
-                                        (lambda (option)
-                                          (cons (hitl-plan-mcp--json-get option 'value)
-                                                (hitl-plan-mcp--json-get option 'label)))
-                                        (append (hitl-plan-mcp--json-get target 'options) nil))
-                                       :default (hitl-plan-mcp--json-get target 'default)
-                                       :context (hitl-plan-mcp--json-get target 'context)
-                                       :risky (eq (hitl-plan-mcp--json-get target 'risky) t))))
-                     (when file (setq plist (plist-put plist :file file)))
-                     (when line (setq plist (plist-put plist :line line)))
-                     (when pos (setq plist (plist-put plist :pos pos)))
-                     (when snippet (setq plist (plist-put plist :snippet snippet)))
-                     plist))
-                 explicit)
-              (hitl-plan-mcp--cleaning-buffers
-               (hitl-plan-mcp--targets domain args explicit))))
-           (_ (hitl-plan-mcp--check-count (* (length targets) (length ops))))
+            (unless parsed-steps
+              (if decisions
+                  (seq-map #'hitl-plan-mcp--parse-decide-target explicit)
+                (hitl-plan-mcp--cleaning-buffers
+                 (hitl-plan-mcp--targets domain args explicit)))))
+           (_ (hitl-plan-mcp--check-count
+               (if parsed-steps
+                   (length parsed-steps)
+                 (* (length targets) (length ops)))))
            (plan (hitl-plan-create
-                  :domain domain :targets targets :ops ops
+                  :domain domain
+                  :targets (unless parsed-steps targets)
+                  :ops (unless parsed-steps ops)
+                  :steps parsed-steps
                   :execution (intern execution)
                   :scope (plist-get args :scope)
                   :directory (hitl-plan-mcp--directory args)
                   :metadata (list :origin 'mcp)
                   :description (or (plist-get args :description)
                                    (format "MCP plan (%s)"
-                                           (mapconcat (lambda (o) (hitl-plan-describe-op domain o))
+                                           (mapconcat (lambda (o)
+                                                        (hitl-plan-describe-op domain o))
                                                       ops ", ")))
                   :log-notes log-notes
                   :note (when (eq log-notes 'one) note))))
@@ -584,13 +648,15 @@ background and the result reports its current status."
                                :scope (:type "object" :description "Domain-defined scope, used to build targets when targets is omitted")
                                :ops (:type "array" :items (:type "object")
                                      :description "Operations as [{op, args}]")
+                               :steps (:type "array" :items (:type "object")
+                                       :description "Ordered per-step entries [{target, op, args}] for execution=steps (alternative to targets x ops)")
                                :description (:type "string" :description "Plan description")
                                :log_notes (:type "string" :enum ["ignore" "one"]
                                            :description "Note logging mode (each is rejected over MCP)")
                                :note (:type "string" :description "Note text when log_notes is one")
                                :directory (:type "string" :description "Directory to store the plan in; must be the global plan directory or a registered domain's directory (default: the domain's directory, else the global plan directory)")
                                :show (:type "boolean" :description "Open the review buffer (default true)"))
-                  :required ["ops"])
+                  :required [])
   (apply #'hitl-plan-mcp-create args))
 
 (mcpkit-register-tool 'plan_list 'hitl

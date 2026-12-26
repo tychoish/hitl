@@ -750,5 +750,45 @@
       (should (<= (length (plist-get t2 :id)) 40))
       (should (string-prefix-p "A very long prompt" (plist-get t2 :id))))))
 
+(ert-deftest hitl-plan-mcp-test/heterogeneous-steps-compile-and-gate ()
+  "`plan_create' supports heterogeneous `:steps' mixing `compile' and `gate'."
+  (let* ((plan-dir (make-temp-file "hitl-plan-mcp-test" t))
+         (hitl-plan-directory plan-dir)
+         (hitl-plan--store (make-hash-table :test #'equal))
+         (dir (make-temp-file "hitl-mcp-steps-" t))
+         (res (hitl-plan-mcp-create
+               :domain "file-target"
+               :steps `[(:op "compile"
+                         :args (:command "make test")
+                         :target (:directory ,dir))
+                        (:op "gate"
+                         :args (:prompt "Deploy?")
+                         :target (:directory ,dir))]
+               :show :json-false)))
+    (unwind-protect
+        (let* ((plan (hitl-plan-load (plist-get res :plan_id)))
+               (steps (hitl-plan-steps plan)))
+          (should (eq 'steps (hitl-plan-execution plan)))
+          (should (= 2 (length steps)))
+          (should (eq 'compile (hitl-plan-op-name (hitl-plan-step-op (nth 0 steps)))))
+          (should (equal '("make test")
+                         (hitl-plan-op-args (hitl-plan-step-op (nth 0 steps)))))
+          (should (eq 'gate (hitl-plan-op-name (hitl-plan-step-op (nth 1 steps)))))
+          (should (equal '("Deploy?")
+                         (hitl-plan-op-args (hitl-plan-step-op (nth 1 steps)))))
+          (should (plistp (hitl-plan-to-plist plan)))
+          (let ((both-err (hitl-plan-mcp-create
+                           :domain "file-target"
+                           :ops [(:op "gate")]
+                           :steps `[(:op "gate" :target (:directory ,dir))]
+                           :show :json-false))
+                (neither-err (hitl-plan-mcp-create
+                              :domain "file-target"
+                              :show :json-false)))
+            (should (plist-get both-err :error))
+            (should (plist-get neither-err :error))))
+      (delete-directory dir t)
+      (delete-directory plan-dir t))))
+
 (provide 'hitl-plan-mcp-test)
 ;;; hitl-plan-mcp-test.el ends here

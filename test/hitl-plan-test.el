@@ -1448,5 +1448,98 @@
         (should (equal "aborted" (hitl-plan-step-message (nth 1 (hitl-plan-steps plan)))))
         (should (eq 'pending (hitl-plan-step-status (nth 2 (hitl-plan-steps plan)))))))))
 
+(ert-deftest hitl-plan-test/compile-buffer-per-plan ()
+  "Each plan gets its own `*hitl-compile: <id>*' buffer in step directory."
+  (let* ((dir (make-temp-file "hitl-compile-dir-" t))
+         (hitl-plan-directory (make-temp-file "hitl-compile-plans-" t))
+         (hitl-plan--store (make-hash-table :test #'equal))
+         (seen nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'compile)
+                   (lambda (cmd)
+                     (push (list (funcall compilation-buffer-name-function 'compilation-mode)
+                                 default-directory
+                                 cmd)
+                           seen))))
+          (let* ((p1 (hitl-plan-create
+                      :domain 'file-target :execution 'steps :save nil
+                      :steps (list (list :op '(compile "echo 1")
+                                         :target (list :directory dir)))))
+                 (p2 (hitl-plan-create
+                      :domain 'file-target :execution 'steps :save nil
+                      :steps (list (list :op '(compile "echo 2")
+                                         :target (list :directory dir))))))
+            (let ((hitl-plan-current-plan p1)
+                  (hitl-plan-current-step (car (hitl-plan-steps p1))))
+              (hitl-plan-compile "echo 1")
+              (hitl-plan-compile "echo 1b"))
+            (let ((hitl-plan-current-plan p2)
+                  (hitl-plan-current-step (car (hitl-plan-steps p2))))
+              (hitl-plan-compile "echo 2"))
+            (setq seen (nreverse seen))
+            (should (= 3 (length seen)))
+            (should (equal (format "*hitl-compile: %s*" (hitl-plan-id p1))
+                           (nth 0 (nth 0 seen))))
+            (should (equal (format "*hitl-compile: %s*" (hitl-plan-id p1))
+                           (nth 0 (nth 1 seen))))
+            (should (equal (format "*hitl-compile: %s*" (hitl-plan-id p2))
+                           (nth 0 (nth 2 seen))))
+            (should (equal (file-name-as-directory (expand-file-name dir))
+                           (nth 1 (nth 0 seen))))))
+      (delete-directory dir t)
+      (delete-directory hitl-plan-directory t))))
+
+(ert-deftest hitl-plan-test/file-target-compile-and-gate-ops ()
+  "Built-in `file-target' `compile' and `gate' ops execute, suspend, and resume."
+  (let* ((dir (make-temp-file "hitl-gate-dir-" t))
+         (file (expand-file-name "sample.el" dir))
+         (hitl-plan-directory (make-temp-file "hitl-gate-plans-" t))
+         (hitl-plan--store (make-hash-table :test #'equal))
+         (compiled nil))
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert ";; sample\n"))
+          (should (hitl-plan-op-spec-queueable
+                   (hitl-plan-get-op 'file-target 'compile)))
+          (should (hitl-plan-op-spec-queueable
+                   (hitl-plan-get-op 'file-target 'gate)))
+          (cl-letf (((symbol-function 'compile)
+                     (lambda (cmd) (push cmd compiled))))
+            (let* ((target (list :file file :line 1))
+                   (plan (hitl-plan-create
+                          :domain 'file-target
+                          :steps (list (list :op '(compile "make test")
+                                             :target target)
+                                       (list :op '(gate "Proceed?")
+                                             :target target)
+                                       (list :op 'gate
+                                             :target target)))))
+              (should (eq 'steps (hitl-plan-execution plan)))
+              (hitl-plan-execute plan)
+              (should (equal '("make test") compiled))
+              (should (eq 'done (hitl-plan-step-status
+                                 (nth 0 (hitl-plan-steps plan)))))
+              (should (eq 'waiting (hitl-plan-step-status
+                                    (nth 1 (hitl-plan-steps plan)))))
+              (should (equal '(:kind gate :prompt "Proceed?")
+                             (hitl-plan-step-request
+                              (nth 1 (hitl-plan-steps plan)))))
+              (hitl-plan-resolve-step plan 2 t)
+              (hitl-plan-execute plan)
+              (should (eq 'done (hitl-plan-step-status
+                                 (nth 1 (hitl-plan-steps plan)))))
+              (should (eq 'waiting (hitl-plan-step-status
+                                    (nth 2 (hitl-plan-steps plan)))))
+              (hitl-plan-resolve-step plan 3 nil)
+              (hitl-plan-execute plan)
+              (should (eq 'skipped (hitl-plan-step-status
+                                    (nth 2 (hitl-plan-steps plan)))))
+              (should (equal "Gate declined"
+                             (hitl-plan-step-message
+                              (nth 2 (hitl-plan-steps plan)))))
+              (should (eq 'complete (hitl-plan-status plan))))))
+      (delete-directory dir t)
+      (delete-directory hitl-plan-directory t))))
+
 (provide 'hitl-plan-test)
 ;;; hitl-plan-test.el ends here

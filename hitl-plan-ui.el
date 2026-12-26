@@ -208,18 +208,44 @@ defaults to `hitl-plan-ui-max-field-width'; longer text ends in an ellipsis."
   (seq-count (lambda (s) (eq (hitl-plan-step-status s) status))
              (hitl-plan-steps plan)))
 
+(defun hitl-plan-ui--wrap-line (line width)
+  "Wrap cleaned LINE to WIDTH columns at word boundaries, returning a list."
+  (if (<= (string-width line) width)
+      (list line)
+    (with-temp-buffer
+      (insert line)
+      (let ((fill-column width)
+            (adaptive-fill-mode nil))
+        (fill-region (point-min) (point-max) nil nil))
+      (split-string (string-trim-right (buffer-string) "\n") "\n"))))
+
 (defun hitl-plan-ui--insert-description (desc)
-  "Insert DESC safely, rendering newlines as indented continuation lines.
-Every line is passed through `hitl-plan-ui-clean-string' and indented past
-column 0 so untrusted text cannot spoof review-buffer headers."
-  (let* ((lines (split-string (format "%s" desc) "\r?\n"))
+  "Insert DESC safely, wrapping to window width as indented lines.
+Every line is passed through `hitl-plan-ui-clean-string' without field
+truncation and indented past column 0 so untrusted text cannot spoof
+review-buffer headers."
+  (let* ((prefix "Description: ")
+         (indent (make-string (length prefix) ?\s))
+         (wrap-width
+          (max 40 (- (or (when-let* ((win (get-buffer-window (current-buffer))))
+                           (window-body-width win))
+                         fill-column
+                         80)
+                     (length prefix))))
+         (raw-lines (split-string (format "%s" desc) "\r?\n"))
+         (wrapped-lines
+          (seq-mapcat (lambda (line)
+                        (hitl-plan-ui--wrap-line
+                         (hitl-plan-ui-clean-string line most-positive-fixnum)
+                         wrap-width))
+                      raw-lines))
          (max-lines (max 1 hitl-plan-ui-max-description-lines))
-         (shown (seq-take lines max-lines))
-         (truncated (> (length lines) max-lines))
-         (indent (make-string (length "Description: ") ?\s)))
-    (insert "Description: " (hitl-plan-ui-clean-string (car shown)) "\n")
-    (dolist (line (cdr shown))
-      (insert indent (hitl-plan-ui-clean-string line) "\n"))
+         (shown (seq-take wrapped-lines max-lines))
+         (truncated (> (length wrapped-lines) max-lines)))
+    (insert prefix (car shown) "\n")
+    (seq-do (lambda (line)
+              (insert indent line "\n"))
+            (cdr shown))
     (when truncated
       (insert indent "…\n"))))
 

@@ -64,6 +64,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'compile)
 (require 'logx)
 (require 'map)
 (require 'seq)
@@ -570,12 +571,67 @@ wins; without it, :line then :pos is used directly."
     (goto-char m)
     (set-marker m nil)))
 
+(defun hitl-plan-compile (command &optional directory)
+  "Run shell COMMAND via `compile' in a per-plan compilation buffer.
+DIRECTORY overrides the working directory; otherwise use the current
+step's directory or `default-directory'."
+  (let* ((plan-id (and hitl-plan-current-plan
+                       (hitl-plan-id hitl-plan-current-plan)))
+         (default-directory
+          (file-name-as-directory
+           (expand-file-name
+            (or directory
+                (and hitl-plan-current-plan hitl-plan-current-step
+                     (hitl-plan-step-directory hitl-plan-current-plan
+                                               hitl-plan-current-step))
+                default-directory))))
+         (compilation-buffer-name-function
+          (lambda (_mode)
+            (if plan-id
+                (format "*hitl-compile: %s*" plan-id)
+              "*compilation*"))))
+    (compile command)))
+
 (hitl-plan-register-domain 'file-target
   :label "File target"
   :resolve-target #'hitl-plan-file-target-resolve
   :capture-target #'hitl-plan-file-target-capture
   :format-target #'hitl-plan-file-target-format
   :visit-target #'hitl-plan-file-target-visit)
+
+(hitl-plan-register-op 'file-target 'compile
+  :label "compile"
+  :queueable t
+  :validate (lambda (&optional command)
+              (unless (and (stringp command)
+                           (not (string-empty-p (string-trim command))))
+                "command must be a non-empty string"))
+  :apply (lambda (command) (hitl-plan-compile command))
+  :describe (lambda (command) (format "compile: %s" command))
+  :from-json (lambda (args) (list (map-elt args :command)))
+  :schema '((:name "command" :type "string" :description "Shell command")))
+
+(hitl-plan-register-op 'file-target 'gate
+  :label "gate"
+  :queueable t
+  :validate (lambda (&optional prompt)
+              (unless (or (null prompt) (stringp prompt))
+                "prompt must be a string"))
+  :apply (lambda (&optional prompt)
+           (hitl-plan-suspend
+            (list :kind 'gate :prompt (or prompt "Confirm to continue"))))
+  :resume (lambda (approved &optional _prompt)
+            (unless approved
+              (hitl-plan-skip "Gate declined")))
+  :describe (lambda (&optional prompt)
+              (if (and prompt (not (string-empty-p prompt)))
+                  (format "gate: %s" prompt)
+                "gate"))
+  :from-json (lambda (args)
+               (when-let* ((p (map-elt args :prompt)))
+                 (list p)))
+  :schema '((:name "prompt" :type "string"
+             :description "Optional confirmation prompt")))
 
 ;;; Persistence
 
@@ -866,64 +922,95 @@ Saved plans are looked for in DIRECTORY (default `hitl-plan-directory')."
     (hitl-plan-step--make :id id :target target :op op)))
 
 (cl-defun hitl-plan-create
-    (&key (domain 'file-target) scope targets ops description
+    (&key (domain 'file-target) scope targets ops steps description
           (log-notes hitl-plan-log-notes) note (status 'draft) directory
-          metadata (save t) id (execution 'bulk))
-  "Create a `hitl-plan' of OPS crossed with TARGETS in DOMAIN.
-SCOPE, DESCRIPTION, LOG-NOTES, NOTE, STATUS and METADATA populate the
-plan.  OPS entries may be `hitl-plan-op's, (NAME . ARGS), or symbols.  Steps are
-grouped by operation, with `:order-last' operations last.  When SAVE is
-non-nil the plan is persisted (in DIRECTORY, else the domain's :directory,
-else `hitl-plan-directory').  ID, when non-nil, is used instead of a
-generated plan ID; it is a `user-error' if a plan with that ID is already
-cached or saved in the target directory (see `hitl-plan--store').  The
-domain's :after-steps-added function is called with the plan and all
-created steps (when any) after the steps are built and before the first
-save.  EXECUTION is `bulk' (operation order, using domain drivers) or
-`steps' (strict step order, pausing at failures and suspended steps).
-Ordered execution does not use the domain's batch driver."
-  (unless (memq execution '(bulk steps))
-    (user-error "Unknown plan execution mode: %S" execution))
-  (unless (hitl-plan-get-domain domain)
-    (user-error "Unknown hitl-plan domain: %S" domain))
-  (when (and id (or (gethash id hitl-plan--store)
-                    (file-exists-p
-                     (hitl-plan-file id (file-name-as-directory
-                                         (expand-file-name
-                                          (or directory (hitl-plan-domain-store domain)
-                                              hitl-plan-directory)))))))
-    (user-error "Plan %s already exists" id))
-  (let* ((norm-ops (seq-map #'hitl-plan--normalize-op ops))
-         (_ (when (and (not (eq execution 'steps))
-                       (seq-some (lambda (op) (eq (hitl-plan-op-name op) 'decide))
-                                 norm-ops))
-              (user-error "Decisions require ordered execution")))
-         (norm-ops (if (eq execution 'steps)
-                       norm-ops
-                     (hitl-plan-order-ops domain norm-ops)))
-         (step-id 0)
-         (steps (seq-mapcat
+          metadata (save t) id execution)
+  "Create a `hitl-plan' of OPS crossed with TARGETS, or explicit STEPS.
+DOMAIN defaults to `file-target'.  SCOPE, DESCRIPTION, LOG-NOTES, NOTE,
+STATUS and METADATA populate the plan.  OPS entries may be
+`hitl-plan-op's, (NAME . ARGS), or symbols.  STEPS, when non-nil, is a
+list of `(:op OP :target TARGET)' plists for heterogeneous ordered
+plans; EXECUTION defaults to `steps' when STEPS is given and `bulk'
+otherwise.  When SAVE is non-nil the plan is persisted (in DIRECTORY,
+else the domain's :directory, else `hitl-plan-directory').  ID, when
+non-nil, is used instead of a generated plan ID; it is a `user-error' if
+a plan with that ID is already cached or saved in the target directory
+\(see `hitl-plan--store').  The domain's :after-steps-added function is
+called with the plan and all created steps (when any) after the steps
+are built and before the first save.  EXECUTION is `bulk' (operation
+order, using domain drivers) or `steps' (strict step order, pausing at
+failures and suspended steps).  Ordered execution does not use the
+domain's batch driver."
+  (let ((execution (or execution (if steps 'steps 'bulk))))
+    (unless (memq execution '(bulk steps))
+      (user-error "Unknown plan execution mode: %S" execution))
+    (when (and steps (not (eq execution 'steps)))
+      (user-error "Explicit steps require ordered execution"))
+    (when (and steps (or ops targets))
+      (user-error "Cannot specify both :steps and :ops/:targets"))
+    (unless (hitl-plan-get-domain domain)
+      (user-error "Unknown hitl-plan domain: %S" domain))
+    (when (and id (or (map-elt hitl-plan--store id)
+                      (file-exists-p
+                       (hitl-plan-file
+                        id (file-name-as-directory
+                            (expand-file-name
+                             (or directory (hitl-plan-domain-store domain)
+                                 hitl-plan-directory)))))))
+      (user-error "Plan %s already exists" id))
+    (let* ((seen-ops nil)
+           (step-id 0)
+           (built-steps
+            (if steps
+                (seq-map
+                 (lambda (entry)
+                   (unless (and (plistp entry)
+                                (plist-member entry :target)
+                                (plist-get entry :op))
+                     (user-error "Step needs :target and :op: %S" entry))
+                   (let* ((raw-op (hitl-plan--normalize-op
+                                   (plist-get entry :op)))
+                          (op (or (seq-find (lambda (o) (equal o raw-op))
+                                            seen-ops)
+                                  (progn (push raw-op seen-ops) raw-op))))
+                     (hitl-plan--make-step
+                      (cl-incf step-id) (plist-get entry :target) op)))
+                 steps)
+              (let* ((raw-ops (seq-map #'hitl-plan--normalize-op ops))
+                     (_ (when (and (not (eq execution 'steps))
+                                   (seq-some (lambda (op)
+                                               (eq (hitl-plan-op-name op)
+                                                   'decide))
+                                             raw-ops))
+                          (user-error "Decisions require ordered execution")))
+                     (ordered-ops (if (eq execution 'steps)
+                                      raw-ops
+                                    (hitl-plan-order-ops domain raw-ops))))
+                (setq seen-ops (reverse ordered-ops))
+                (seq-mapcat
                  (lambda (op)
-                   (mapcar (lambda (target)
-                             (hitl-plan--make-step (cl-incf step-id) target op))
-                           targets))
-                 norm-ops))
-         (plan (hitl-plan--make
-                :id (or id (hitl-plan--next-id
-                          (or directory (hitl-plan-domain-store domain))))
-                :domain domain
-                :created (hitl-plan--now) :description description
-                :scope scope :ops norm-ops :log-notes log-notes :note note
-                :steps steps :status status
-                :directory (or directory (hitl-plan-domain-store domain))
-                :metadata metadata :execution execution)))
-    (when-let* ((hook (hitl-plan-domain-after-steps-added
-                       (hitl-plan-get-domain domain)))
-                (steps steps))
-      (funcall hook plan steps))
-    (puthash (hitl-plan-id plan) plan hitl-plan--store)
-    (when save (hitl-plan-save plan))
-    plan))
+                   (seq-map (lambda (target)
+                              (hitl-plan--make-step
+                               (cl-incf step-id) target op))
+                            targets))
+                 ordered-ops))))
+           (norm-ops (nreverse seen-ops))
+           (plan (hitl-plan--make
+                  :id (or id (hitl-plan--next-id
+                              (or directory (hitl-plan-domain-store domain))))
+                  :domain domain
+                  :created (hitl-plan--now) :description description
+                  :scope scope :ops norm-ops :log-notes log-notes :note note
+                  :steps built-steps :status status
+                  :directory (or directory (hitl-plan-domain-store domain))
+                  :metadata metadata :execution execution)))
+      (when-let* ((hook (hitl-plan-domain-after-steps-added
+                         (hitl-plan-get-domain domain)))
+                  (built-steps built-steps))
+        (funcall hook plan built-steps))
+      (setf (map-elt hitl-plan--store (hitl-plan-id plan)) plan)
+      (when save (hitl-plan-save plan))
+      plan)))
 
 (defun hitl-plan-add-op (plan op &optional targets)
   "Add OP to PLAN for TARGETS (default: PLAN's unique existing targets).
