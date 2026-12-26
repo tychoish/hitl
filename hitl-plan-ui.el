@@ -233,29 +233,47 @@ column 0 so untrusted text cannot spoof review-buffer headers."
                    (let* ((status (hitl-plan-step-status step))
                           (answered (and (memq status '(done ready))
                                          (plist-get meta :answered-by)))
+                          (open (memq (hitl-plan-step-id step)
+                                      hitl-plan-ui--open-decisions))
+                          (file-col (if fmt
+                                        (or (car (ignore-errors (funcall fmt target))) "")
+                                      ""))
+                          (id-or-prompt
+                           (or (plist-get target :id)
+                               (when-let* ((p (plist-get target :prompt)))
+                                 (hitl-plan-ui-clean-string p 40))
+                               (when-let* ((f (plist-get target :file)))
+                                 (file-name-nondirectory f))
+                               "decision"))
+                          (default-label
+                           (or (cdr (assoc (plist-get target :default)
+                                           (plist-get target :options)))
+                               (format "%s" (plist-get target :default))))
                           (choice-label
                            (when answered
                              (or (cdr (assoc (hitl-plan-step-response step)
                                              (plist-get target :options)))
                                  (format "%S" (hitl-plan-step-response step))))))
-                     (cons "" (format "decide: %s [%S > %S]%s%s%s"
-                                      (or (plist-get target :id) "decision")
-                                      (plist-get target :default)
-                                      (hitl-plan-decide-policy step)
-                                      (if (and (plist-get target :risky) (not answered))
-                                          " [RISKY]"
-                                        "")
-                                      (if answered
-                                          (format " -> %s (answered by %s%s)"
-                                                  choice-label
-                                                  answered
-                                                  (if-let* ((at (plist-get meta :answered-at)))
-                                                      (concat " @ " at)
-                                                    ""))
-                                        "")
-                                      (if (eq status 'waiting)
-                                          (concat " " (plist-get target :prompt))
-                                        ""))))
+                     (cons file-col
+                           (format "%sdecide: %s [default: %s | policy: %s]%s%s%s"
+                                   (if open "▾ " "▸ ")
+                                   id-or-prompt
+                                   default-label
+                                   (hitl-plan-decide-policy step)
+                                   (if (and (plist-get target :risky) (not answered))
+                                       " [RISKY]"
+                                     "")
+                                   (if answered
+                                       (format " -> %s (answered by %s%s)"
+                                               choice-label
+                                               answered
+                                               (if-let* ((at (plist-get meta :answered-at)))
+                                                   (concat " @ " at)
+                                                 ""))
+                                     "")
+                                   (if (eq status 'waiting)
+                                       (concat " " (plist-get target :prompt))
+                                     ""))))
                  (and fmt (ignore-errors (funcall fmt target)))))
          (file (and (consp target) (plistp target) (plist-get target :file))))
     ;; Show the full (abbreviated) path, not just the name, so look-alike
@@ -326,12 +344,12 @@ MULTI-OP adds an op column.  Optional WIDTHS is a plist from
                        (cdr cols))))
     (propertize
      (concat (propertize (pcase status
-                           ('pending "[x] ")
-                           ('ready "[x] ")
+                           ('pending "[ ] ")
+                           ('ready "[>] ")
+                           ('skipped "[-] ")
+                           ('done "[✓] ")
                            ('active "[…] ")
                            ('waiting "[?] ")
-                           ('skipped "[ ] ")
-                           ('done "[✓] ")
                            (_ "[!] "))
                          'face face)
              (propertize body 'face face)
@@ -778,7 +796,7 @@ DOMAIN restrict both the picker and the lookup of PLAN-ID."
                         (list (when (> pending 0) (format "%d pending" pending))
                               (when (> waiting 0) (format "%d waiting" waiting))
                               (when (> risky 0) (format "%d risky awaiting answer" risky))))))
-      (format "Decisions:   %d/%d decided%s"
+      (format "Decisions:   %d/%d decided%s (TAB fold)"
               decided total
               (if parts (concat " (" (string-join parts ", ") ")") "")))))
 

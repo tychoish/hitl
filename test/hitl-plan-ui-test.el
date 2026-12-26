@@ -229,10 +229,10 @@
            (steps (hitl-plan-steps plan)))
       (setf (hitl-plan-step-status (nth 2 steps)) 'done)
       (with-current-buffer (hitl-plan-review plan nil)
-        (should (string-match-p "\\[x\\]" (buffer-string)))
+        (should (string-match-p "\\[ \\]" (buffer-string)))
         (hitl-plan-ui-skip-all)
         (should (equal (mapcar #'hitl-plan-step-status steps) '(skipped skipped done)))
-        (should (string-match-p "\\[ \\]" (buffer-string)))
+        (should (string-match-p "\\[-\\]" (buffer-string)))
         (hitl-plan-ui-test--goto-step 1)
         (hitl-plan-ui-toggle-skip)
         (should (equal (mapcar #'hitl-plan-step-status steps) '(pending skipped done)))
@@ -545,8 +545,16 @@
            (step (car (hitl-plan-steps plan))))
       ;; Single-op: no op column.
       (let ((line (hitl-plan-ui--format-step plan step nil)))
-        (should (string-match-p "\\`\\[x\\]  +1 \\[pending\\] a.org +Alpha\n\\'" line))
+        (should (string-match-p "\\`\\[ \\]  +1 \\[pending\\] a.org +Alpha\n\\'" line))
         (should (eq step (get-text-property 0 'hitl-plan-step line))))
+      ;; Status glyphs for ready, skipped, and done.
+      (setf (hitl-plan-step-status step) 'ready)
+      (should (string-prefix-p "[>] " (hitl-plan-ui--format-step plan step nil)))
+      (setf (hitl-plan-step-status step) 'skipped)
+      (should (string-prefix-p "[-] " (hitl-plan-ui--format-step plan step nil)))
+      (setf (hitl-plan-step-status step) 'done)
+      (should (string-prefix-p "[✓] " (hitl-plan-ui--format-step plan step nil)))
+      (setf (hitl-plan-step-status step) 'pending)
       ;; Multi-op: a 14 column op description, truncated.
       (hitl-plan-register-op 'stub 'a-very-long-operation-name :apply #'ignore)
       (setf (hitl-plan-step-op step)
@@ -737,7 +745,7 @@
         (should (eq 'complete (hitl-plan-status plan)))
         (let ((s (buffer-string)))
           (should (string-match-p "Progress: +1/2 done, 0 pending, 0 failed, 1 skipped" s))
-          (should (string-match-p "\\[ \\] +2 \\[skipped\\] c\\.org +Gamma — dirty worktree" s)))
+          (should (string-match-p "\\[-\\] +2 \\[skipped\\] c\\.org +Gamma — dirty worktree" s)))
         (should (seq-some (lambda (m) (string-match-p "1 done, 0 failed, 1 skipped" m))
                           msgs))
         (hitl-plan-ui-test--goto-step 2)
@@ -1153,6 +1161,29 @@
         (should (eq 'complete (hitl-plan-status plan)))
         (should-not (hitl-plan-step-response step))))))
 
+
+(ert-deftest hitl-plan-ui-test/decide-format-target-disclosure-and-file-col ()
+  "Decide rows show disclosure marker, default label, policy, and file column."
+  (require 'hitl-plan-decide)
+  (hitl-plan-ui-test--with-env
+    (let* ((plan (hitl-plan-create
+                  :domain 'stub :execution 'steps :ops '(decide)
+                  :targets '((:file "dir/foo.el"
+                                    :prompt "Archive this file?"
+                                    :options ((keep . "Keep it") (archive . "Archive it"))
+                                    :default archive))))
+           (step (car (hitl-plan-steps plan))))
+      (with-temp-buffer
+        (let ((hitl-plan-ui--open-decisions nil))
+          (let ((cols (hitl-plan-ui--format-target plan step)))
+            (should (equal "dir/foo.el" (car cols)))
+            (should (string-match-p
+                     "\\`▸ decide: Archive this file\\? \\[default: Archive it | policy: assume-default\\]"
+                     (cdr cols)))))
+        (let ((hitl-plan-ui--open-decisions (list (hitl-plan-step-id step))))
+          (let ((cols (hitl-plan-ui--format-target plan step)))
+            (should (equal "dir/foo.el" (car cols)))
+            (should (string-prefix-p "▾ decide: " (cdr cols)))))))))
 
 (provide 'hitl-plan-ui-test)
 ;;; hitl-plan-ui-test.el ends here

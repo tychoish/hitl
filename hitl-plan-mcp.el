@@ -394,7 +394,10 @@ one is left alone."
                            :label (or (hitl-plan-op-spec-label spec) :null)
                            :queueable (if (hitl-plan-op-spec-queueable spec) t :json-false)
                            :order_last (if (hitl-plan-op-spec-order-last spec) t :json-false)
-                           :schema (vconcat (hitl-plan-op-spec-schema spec))))
+                           :schema (let ((schema (hitl-plan-op-spec-schema spec)))
+                                     (if (stringp schema)
+                                         (vector schema)
+                                       (vconcat schema)))))
                    specs))))))
 
 (defun hitl-plan-mcp-create (&rest args)
@@ -429,17 +432,32 @@ marked `:origin mcp' (never taken from ARGS), so it is untrusted: see
             (if decisions
                 (mapcar
                  (lambda (target)
-                   (list :id (hitl-plan-mcp--json-get target 'id)
-                         :prompt (hitl-plan-mcp--json-get target 'prompt)
-                         :options
-                         (mapcar
-                          (lambda (option)
-                            (cons (hitl-plan-mcp--json-get option 'value)
-                                  (hitl-plan-mcp--json-get option 'label)))
-                          (append (hitl-plan-mcp--json-get target 'options) nil))
-                         :default (hitl-plan-mcp--json-get target 'default)
-                         :context (hitl-plan-mcp--json-get target 'context)
-                         :risky (eq (hitl-plan-mcp--json-get target 'risky) t)))
+                   (let* ((file (hitl-plan-mcp--json-get target 'file))
+                          (line (hitl-plan-mcp--json-get target 'line))
+                          (pos (hitl-plan-mcp--json-get target 'pos))
+                          (snippet (hitl-plan-mcp--json-get target 'snippet))
+                          (prompt (hitl-plan-mcp--json-get target 'prompt))
+                          (id (or (hitl-plan-mcp--json-get target 'id)
+                                  (when (stringp file)
+                                    (file-name-nondirectory file))
+                                  (when (stringp prompt)
+                                    (truncate-string-to-width prompt 40 nil nil "..."))))
+                          (plist (list :id id
+                                       :prompt prompt
+                                       :options
+                                       (mapcar
+                                        (lambda (option)
+                                          (cons (hitl-plan-mcp--json-get option 'value)
+                                                (hitl-plan-mcp--json-get option 'label)))
+                                        (append (hitl-plan-mcp--json-get target 'options) nil))
+                                       :default (hitl-plan-mcp--json-get target 'default)
+                                       :context (hitl-plan-mcp--json-get target 'context)
+                                       :risky (eq (hitl-plan-mcp--json-get target 'risky) t))))
+                     (when file (setq plist (plist-put plist :file file)))
+                     (when line (setq plist (plist-put plist :line line)))
+                     (when pos (setq plist (plist-put plist :pos pos)))
+                     (when snippet (setq plist (plist-put plist :snippet snippet)))
+                     plist))
                  explicit)
               (hitl-plan-mcp--cleaning-buffers
                (hitl-plan-mcp--targets domain args explicit))))
@@ -562,7 +580,7 @@ background and the result reports its current status."
                                :execution (:type "string" :enum ["bulk" "steps"]
                                            :description "Execution mode; decisions use steps")
                                :targets (:type "array" :items (:type "object")
-                                         :description "Targets as the domain defines (file-target: {file, line, pos, snippet})")
+                                         :description "Targets as the domain defines (file-target: {file, line, pos, snippet}; decide: {id, prompt, options: [{value, label}], default, context, risky})")
                                :scope (:type "object" :description "Domain-defined scope, used to build targets when targets is omitted")
                                :ops (:type "array" :items (:type "object")
                                      :description "Operations as [{op, args}]")

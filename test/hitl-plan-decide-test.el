@@ -459,7 +459,7 @@
         (setq hitl-plan-ui--plan mixed)
         (hitl-plan-ui--render mixed)
         (let ((s (buffer-string)))
-          (should (string-match-p "^Decisions: +0/3 decided (3 pending, 1 risky awaiting answer)$" s))
+          (should (string-match-p "^Decisions: +0/3 decided (3 pending, 1 risky awaiting answer) (TAB fold)$" s))
           (should (string-match-p "\\[RISKY\\]" s)))
         ;; Toggle-all expands all 3 decision steps, then collapses them.
         (hitl-plan-ui-toggle-all-decisions)
@@ -503,7 +503,7 @@
           (should (eq (hitl-plan-decide-policy d2) 'assume-default))
           (should (eq (hitl-plan-step-status d3) 'pending)))
         (let ((s (buffer-string)))
-          (should (string-match-p "^Decisions: +1/3 decided (2 pending)$" s))
+          (should (string-match-p "^Decisions: +1/3 decided (2 pending) (TAB fold)$" s))
           (should (string-match-p "- Delete \\[chosen\\]" s)))
         ;; Executing now runs all steps smoothly without halting.
         (hitl-plan-execute mixed)
@@ -571,6 +571,14 @@
         (should (eq (hitl-plan-step-status d1) 'ready))
         (should (eq (hitl-plan-step-response d1) 'b))
         (should (eq (hitl-plan-step-status d2) 'pending))))))
+
+(ert-deftest hitl-plan-decide-op-has-schema ()
+  "The registered decide op includes a non-empty target schema."
+  (require 'hitl-plan-decide)
+  (hitl-plan-decide-register)
+  (let ((spec (hitl-plan-get-op 'file-target 'decide)))
+    (should spec)
+    (should (hitl-plan-op-spec-schema spec))))
 
 (provide 'hitl-plan-decide-test)
 ;;; hitl-plan-decide-test.el ends here

@@ -128,6 +128,7 @@ risky decisions retain `must-stop'."
   "Register the decision operation for every domain."
   (hitl-plan-register-op t 'decide
     :label "decide" :queueable t
+    :schema '("target: {id, prompt, options: [{value, label}], default, context?, risky?}")
     :apply #'hitl-plan-decide--apply :resume #'hitl-plan-decide--resume
     :describe (lambda (&rest _) "decide")))
 

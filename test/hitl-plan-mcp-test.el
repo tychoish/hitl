@@ -715,5 +715,40 @@
           (hitl-plan-mcp-test--call "plan_execute" (list :plan_id id))
           (should (equal async-called id)))))))
 
+(ert-deftest hitl-plan-mcp-test/decide-schema-and-target-fields ()
+  "plan_ops returns decide schema; plan_create preserves file fields and fallback id."
+  (require 'hitl-plan-decide)
+  (hitl-plan-mcp-test--with-env
+    (hitl-plan-decide-register)
+    (let* ((ops-res (hitl-plan-mcp-test--call "plan_ops" '(:domain "stub")))
+           (ops (append (plist-get ops-res :ops) nil))
+           (decide-op (seq-find (lambda (o) (equal (plist-get o :name) "decide")) ops)))
+      (should decide-op)
+      (should (> (length (plist-get decide-op :schema)) 0))
+      (should (stringp (aref (plist-get decide-op :schema) 0))))
+    (let* ((res (hitl-plan-mcp-create
+                 :domain "stub"
+                 :ops [(:op "decide")]
+                 :targets `[(:file "/tmp/dir/alpha.el" :line 12 :pos 100 :snippet "foo"
+                             :prompt "Keep alpha?"
+                             :options [(:value "keep" :label "Keep")
+                                       (:value "drop" :label "Drop")]
+                             :default "keep")
+                            (:prompt "A very long prompt that should be truncated for fallback id"
+                             :options [(:value "yes" :label "Yes")]
+                             :default "yes")]
+                 :show :json-false))
+           (plan (hitl-plan-load (plist-get res :plan_id)))
+           (t1 (hitl-plan-step-target (nth 0 (hitl-plan-steps plan))))
+           (t2 (hitl-plan-step-target (nth 1 (hitl-plan-steps plan)))))
+      (should (equal (plist-get t1 :id) "alpha.el"))
+      (should (equal (plist-get t1 :file) "/tmp/dir/alpha.el"))
+      (should (= (plist-get t1 :line) 12))
+      (should (= (plist-get t1 :pos) 100))
+      (should (equal (plist-get t1 :snippet) "foo"))
+      (should (stringp (plist-get t2 :id)))
+      (should (<= (length (plist-get t2 :id)) 40))
+      (should (string-prefix-p "A very long prompt" (plist-get t2 :id))))))
+
 (provide 'hitl-plan-mcp-test)
 ;;; hitl-plan-mcp-test.el ends here
