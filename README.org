@@ -50,7 +50,7 @@ or protocol.
 
 * Bulk Action Plans (hitl-plan)
 
-[[file:hitl-plan.el][~hitl-plan~]] is a domain-agnostic engine for resumable bulk action plans. A
+[[file:hitl-plan.el][hitl-plan]] is a domain-agnostic engine for resumable bulk action plans. A
 plan is a set of targets crossed with an ordered list of operations, and each
 (target, operation) pair is a step with its own status: =pending=, =done=,
 =failed=, =skipped=, or a domain-chosen terminal status such as =missing=. That
@@ -71,7 +71,7 @@ and ~hitl-plan-mcp~ holds the MCP tools.
 
 ** Registering a Domain with ~hitl-plan-register-domain~
 
-[[file:hitl-plan.el::hitl-plan-register-domain][~hitl-plan-register-domain~]] takes a domain name symbol and these keyword
+[[file:hitl-plan.el::hitl-plan-register-domain][hitl-plan-register-domain]] takes a domain name symbol and these keyword
 slots, all of them optional:
 
 | Slot                  | Purpose                                                                  |
@@ -98,15 +98,15 @@ slots, all of them optional:
 | =:recover-step=       | =(lambda (PLAN STEP))= dispatching recovery for a failed step            |
 | =:after-reset=        | =(lambda (PLAN RESET-STEPS))= clearing domain-specific execution state   |
 
-~:directory~ supplies the store for [[file:hitl-plan.el::hitl-plan-create][~hitl-plan-create~]] when the caller gives no
-directory, and for [[file:hitl-plan.el::hitl-plan-list][~hitl-plan-list~]] and [[file:hitl-plan.el::hitl-plan-get][~hitl-plan-get~]] when the caller gives a
+~:directory~ supplies the store for [[file:hitl-plan.el::hitl-plan-create][hitl-plan-create]] when the caller gives no
+directory, and for [[file:hitl-plan.el::hitl-plan-list][hitl-plan-list]] and [[file:hitl-plan.el::hitl-plan-get][hitl-plan-get]] when the caller gives a
 domain. A plan's own ~directory~ slot is authoritative for saving, reloading,
 and refreshing.
 
 ~:migrate-plist~ runs when loading data whose =:domain= names the domain, and
 also when data has no =:domain= and a legacy domain is supplied. The legacy
-domain comes from the =LEGACY-DOMAIN= argument of [[file:hitl-plan.el::hitl-plan-load][~hitl-plan-load~]] and
-[[file:hitl-plan.el::hitl-plan-from-plist][~hitl-plan-from-plist~]]. In ~hitl-plan-load~ without that argument, it is the
+domain comes from the =LEGACY-DOMAIN= argument of [[file:hitl-plan.el::hitl-plan-load][hitl-plan-load]] and
+[[file:hitl-plan.el::hitl-plan-from-plist][hitl-plan-from-plist]]. In ~hitl-plan-load~ without that argument, it is the
 registered domain whose store equals the file's directory, and =file-target=
 when no domain matches.
 
@@ -115,7 +115,7 @@ by marking them skipped. It isn't called when there are no new steps.
 
 ** Registering Operations with ~hitl-plan-register-op~
 
-[[file:hitl-plan.el::hitl-plan-register-op][~hitl-plan-register-op~]] takes a domain (a symbol, or =t= for a fallback used
+[[file:hitl-plan.el::hitl-plan-register-op][hitl-plan-register-op]] takes a domain (a symbol, or =t= for a fallback used
 by any domain) and an operation name, plus these keywords:
 
 - =:key=: a character, unique within the domain (used in prompts and the
@@ -172,14 +172,14 @@ and reviews a plan.
 
 ** Execution with the Default Iterator or a Domain Driver
 
-[[file:hitl-plan.el::hitl-plan-execute][~hitl-plan-execute~]] runs operations in order, with =:order-last= operations
+[[file:hitl-plan.el::hitl-plan-execute][hitl-plan-execute]] runs operations in order, with =:order-last= operations
 last. Without a domain =:driver=, the built-in iterator runs each pending step
 quit-safely and saves the plan after every step. A =C-g= between steps, or
 during one, leaves completed steps =done=, the rest =pending=, and the plan
 =paused=. To continue, call ~hitl-plan-execute~ again or resume from the review
 buffer. Targets that no longer resolve get the domain's ~:unresolved-status~.
 
-[[file:hitl-plan.el::hitl-plan-after-apply-functions][~hitl-plan-after-apply-functions~]] runs after a normal execution, whether the
+[[file:hitl-plan.el::hitl-plan-after-apply-functions][hitl-plan-after-apply-functions]] runs after a normal execution, whether the
 plan ends complete or paused. When a domain driver or batch rebuild signals an
 error, the hook is skipped: the plan is paused, saved, and the error
 re-signalled.
@@ -191,13 +191,13 @@ so operations should be idempotent. A plan whose steps all failed still ends
 A domain =:driver= suits domains that must iterate natively, for example
 through another package's bulk-action loop. The engine calls the driver once
 per operation as =(lambda (PLAN OP PENDING-STEPS RESOLVED-ALIST))=, after the
-domain's ~:rebuild-batch~ has run and with [[file:hitl-plan.el::hitl-plan-batch-buffer][~hitl-plan-batch-buffer~]] bound to the
-batch buffer. The driver must call [[file:hitl-plan.el::hitl-plan-run-step][~hitl-plan-run-step~]] for each target it
+domain's ~:rebuild-batch~ has run and with [[file:hitl-plan.el::hitl-plan-batch-buffer][hitl-plan-batch-buffer]] bound to the
+batch buffer. The driver must call [[file:hitl-plan.el::hitl-plan-run-step][hitl-plan-run-step]] for each target it
 processes, which records the status and saves the plan. A =C-g= inside the
 driver still pauses the plan cleanly.
 
-Two hooks run for every domain, and [[file:hitl-plan.el::hitl-plan-in-domain-p][~hitl-plan-in-domain-p~]] filters them by
-domain: [[file:hitl-plan.el::hitl-plan-step-functions][~hitl-plan-step-functions~]] runs per step, and
+Two hooks run for every domain, and [[file:hitl-plan.el::hitl-plan-in-domain-p][hitl-plan-in-domain-p]] filters them by
+domain: [[file:hitl-plan.el::hitl-plan-step-functions][hitl-plan-step-functions]] runs per step, and
 ~hitl-plan-after-apply-functions~ runs after execution with the newly done
 steps.
 
@@ -430,24 +430,24 @@ first registered of them.
 Each plan is one =.eld= file, named by plan id (=plan-YYYYMMDD-HHMMSS-XXXX=),
 and the engine writes it atomically (temp file plus rename) in the plan's
 directory. That directory is the ~directory~ argument to ~hitl-plan-create~,
-else the domain's ~:directory~, else [[file:hitl-plan.el::hitl-plan-directory][~hitl-plan-directory~]] (default =hitl-plans/=
+else the domain's ~:directory~, else [[file:hitl-plan.el::hitl-plan-directory][hitl-plan-directory]] (default =hitl-plans/=
 under your Emacs directory). The format version is
-[[file:hitl-plan.el::hitl-plan-format-version][~hitl-plan-format-version~]].
+[[file:hitl-plan.el::hitl-plan-format-version][hitl-plan-format-version]].
 
 Three variables customize persistence and notes:
 
 - ~hitl-plan-directory~: the global default store.
-- [[file:hitl-plan.el::hitl-plan-log-notes][~hitl-plan-log-notes~]]: =ignore= (default), =one= (a shared note), or =each=
+- [[file:hitl-plan.el::hitl-plan-log-notes][hitl-plan-log-notes]]: =ignore= (default), =one= (a shared note), or =each=
   (prompt per step, which MCP and queues don't allow).
-- [[file:hitl-plan.el::hitl-plan-save-buffers][~hitl-plan-save-buffers~]] (default =t=): save modified buffers after steps.
+- [[file:hitl-plan.el::hitl-plan-save-buffers][hitl-plan-save-buffers]] (default =t=): save modified buffers after steps.
   The engine finds buffers through each step target's =:file= (plist targets).
   For steps whose target has no =:file=, it reports a nil file to
   ~hitl-plan-after-apply-functions~ and saves nothing.
 
 ** Review Buffer Keys in hitl-plan-mode
 
-[[file:hitl-plan-ui.el::hitl-plan-review][~hitl-plan-review~]] opens the plan in =*hitl-plan: ID*=
-([[file:hitl-plan-ui.el::hitl-plan-mode][~hitl-plan-mode~]]), which shows the plan metadata, the operation pipeline, and
+[[file:hitl-plan-ui.el::hitl-plan-review][hitl-plan-review]] opens the plan in =*hitl-plan: ID*=
+([[file:hitl-plan-ui.el::hitl-plan-mode][hitl-plan-mode]]), which shows the plan metadata, the operation pipeline, and
 each step's status and target.
 
 | Key                   | Action                                                   |
@@ -487,16 +487,16 @@ regeneration this callback receives the newly generated steps.
 ** Resuming Plans with hitl-plan-resume
 
 ~M-x hitl-plan-resume~ prompts for a draft, paused, or running plan and
-reopens the plan in its review buffer. [[file:hitl-plan-ui.el::hitl-plan-resume][~hitl-plan-resume~]] accepts optional
+reopens the plan in its review buffer. [[file:hitl-plan-ui.el::hitl-plan-resume][hitl-plan-resume]] accepts optional
 =PLAN-ID=, =DIRECTORY=, and =DOMAIN= arguments to skip the prompt or restrict
 the search.
 
-[[file:hitl-plan-ui.el::hitl-plan-ui-read-from][~hitl-plan-ui-read-from~]] prompts for one of a given list of plans, annotated
-with status, progress, age and description. [[file:hitl-plan-ui.el::hitl-plan-ui-refresh-plan][~hitl-plan-ui-refresh-plan~]]
+[[file:hitl-plan-ui.el::hitl-plan-ui-read-from][hitl-plan-ui-read-from]] prompts for one of a given list of plans, annotated
+with status, progress, age and description. [[file:hitl-plan-ui.el::hitl-plan-ui-refresh-plan][hitl-plan-ui-refresh-plan]]
 re-renders a plan's review buffer if one is live, for callers that change a
 plan outside the buffer.
 
-When [[file:hitl-ui.el::hitl-indicator-include-plans][~hitl-indicator-include-plans~]] is non-nil (default nil),
+When [[file:hitl-ui.el::hitl-indicator-include-plans][hitl-indicator-include-plans]] is non-nil (default nil),
 ~hitl-indicator-mode~ also counts draft and paused plans alongside pending
 questions.
 
@@ -519,7 +519,7 @@ questions.
 
 ** Plan Tools on the hitl Service
 
-[[file:hitl-plan-mcp.el][~hitl-plan-mcp~]] exposes plans on the same =hitl= service:
+[[file:hitl-plan-mcp.el][hitl-plan-mcp]] exposes plans on the same =hitl= service:
 
 #+BEGIN_SRC elisp
 (require 'hitl-plan-mcp)
@@ -540,7 +540,7 @@ questions.
   re-rendered afterwards.
 
 Each tool wraps a plain function that returns the same plist:
-[[file:hitl-plan-mcp.el::hitl-plan-mcp-create][~hitl-plan-mcp-create~]], ~-list~, ~-status~, ~-discard~, ~-execute~, ~-ops~, and
+[[file:hitl-plan-mcp.el::hitl-plan-mcp-create][hitl-plan-mcp-create]], ~-list~, ~-status~, ~-discard~, ~-execute~, ~-ops~, and
 ~-domains~, all taking the tool's arguments as keywords. Other packages can
 call these functions without going through mcpkit. =:null= arguments count as
 absent. When =plan_create= causes a domain's =:build-batch= to create a
@@ -548,7 +548,7 @@ buffer, the tool kills that buffer once the targets are extracted.
 
 Over MCP, only =:queueable= operations are accepted, the =each= log-notes mode
 is rejected, and handlers never prompt. Failures return an =:error= plist.
-~plan_execute~ runs the plan only when [[file:hitl-plan.el::hitl-plan-agent-may-apply][~hitl-plan-agent-may-apply~]] is non-nil
+~plan_execute~ runs the plan only when [[file:hitl-plan.el::hitl-plan-agent-may-apply][hitl-plan-agent-may-apply]] is non-nil
 (default nil). Otherwise the tool opens the review buffer and returns
 =awaiting_user_confirmation=, and the user makes the decision.
 
@@ -585,7 +585,7 @@ interactive use is not restricted.
 ** Restrictions on Origin-MCP Plans through hitl-plan-restricted
 
 While the engine creates or executes a plan of origin mcp, it binds
-[[file:hitl-plan.el::hitl-plan-restricted][~hitl-plan-restricted~]] (see [[file:hitl-plan.el::hitl-plan-restricted-p][~hitl-plan-restricted-p~]]), so domains and
+[[file:hitl-plan.el::hitl-plan-restricted][hitl-plan-restricted]] (see [[file:hitl-plan.el::hitl-plan-restricted-p][hitl-plan-restricted-p]]), so domains and
 operations can refuse risky actions. A domain may supply =:sanitize-target=,
 which the MCP tools apply to caller-supplied targets so the review shows what
 execution acts on. For such plans, the built-in =file-target= domain opens
@@ -594,8 +594,8 @@ allowed-files check (see its =docs/bulk.org=).
 
 ** Step Count, String Length, and Plan Id Limits
 
-- [[file:hitl-plan-mcp.el::hitl-plan-max-steps][~hitl-plan-max-steps~]] (default 1000): targets times operations.
-- [[file:hitl-plan-mcp.el::hitl-plan-max-string-length][~hitl-plan-max-string-length~]] (default 4096): the description, the note and
+- [[file:hitl-plan-mcp.el::hitl-plan-max-steps][hitl-plan-max-steps]] (default 1000): targets times operations.
+- [[file:hitl-plan-mcp.el::hitl-plan-max-string-length][hitl-plan-max-string-length]] (default 4096): the description, the note and
   any string inside targets, scope and operation arguments.
 - The tools type check arguments before saving anything (targets and
   operations are arrays of objects, descriptions and notes are strings), so a
@@ -609,8 +609,8 @@ operation arguments as one safe, truncated line. Newlines and control
 characters are escaped, bidirectional-override and other invisible characters
 appear as =\uXXXX=, and operation arguments are printed with =%S=. The file
 column shows the abbreviated full path, cut from the left, instead of the file
-name. [[file:hitl-plan-ui.el::hitl-plan-ui-max-field-width][~hitl-plan-ui-max-field-width~]] and
-[[file:hitl-plan-ui.el::hitl-plan-ui-file-width][~hitl-plan-ui-file-width~]] control the widths.
+name. [[file:hitl-plan-ui.el::hitl-plan-ui-max-field-width][hitl-plan-ui-max-field-width]] and
+[[file:hitl-plan-ui.el::hitl-plan-ui-file-width][hitl-plan-ui-file-width]] control the widths.
 
 ** Agents with Eval or Shell Access Are Out of Scope
 
