@@ -106,7 +106,8 @@
 (mcpkit-register-tool 'list_pending_questions 'hitl
   :description "List all pending questions."
   :input-schema '(:type "object"
-                  :properties (:target (:type "string" :description "Optional target context filter")))
+                  :properties (:target (:type "string" :description "Optional target context filter")
+                               :target_shell (:type "string" :description "Legacy alias for target filter")))
   (let* ((target (or (plist-get args :target) (plist-get args :target_shell)))
          (pending (hitl-list-pending target)))
     (mapcar (lambda (q)
